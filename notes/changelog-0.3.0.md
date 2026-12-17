@@ -12,6 +12,12 @@ Linux.
   these Macs, also from a terminal running under Rosetta, and still explains
   that Intel Macs need a source build.
 
+### Bug Fixes
+
+- **pipe:** a client turned away by a busy pipe, bench or chat server always
+  gets the "already serving another client" (or "chat session with another
+  participant") message; it sometimes exited successfully with no output.
+
 ### Documentation
 
 - **install:** verify and install the macOS archive by hand with `shasum`, and

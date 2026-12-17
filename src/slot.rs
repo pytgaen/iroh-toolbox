@@ -451,82 +451,97 @@ impl Server {
     /// handshake stream, which carries no application byte yet.
     pub async fn authenticate(&self, conn: &Connection, timeout: Duration) -> Result<Handshake> {
         tokio::time::timeout(timeout, async {
-            // A silent connection holds a handshake slot: it gets less time
-            // than the whole handshake, counted from the end of the transport
-            // handshake and stretched on slow paths.
-            let hello = tokio::time::timeout(network::hello_deadline(conn), async {
-                let (send, mut recv) = conn.accept_bi().await?;
-                Ok::<_, anyhow::Error>((send, read_frame(&mut recv).await?, recv))
-            })
-            .await
-            .context("client sent no hello in time")??;
-            let (mut send, hello, mut recv) = hello;
-            let Frame::Hello {
-                version,
-                slot,
-                nonce_c,
-            } = hello
-            else {
-                bail!("invalid slot message");
-            };
-            // The protocol is judged here, with the slot: a wrong protocol and
-            // a wrong slot get the same answer, which names neither.
-            let protocol = Protocol::from_alpn(conn.alpn());
-            if version != VERSION || slot != self.slot || protocol != Some(self.protocol) {
-                return Err(refuse(
-                    conn,
-                    WRONG_SLOT,
-                    "unknown slot or protocol",
-                    format!(
-                        "client asked for slot \"{slot}\" over {}; this server serves slot \"{}\" over {}",
-                        protocol.map_or("an unknown protocol", Protocol::name),
-                        self.slot,
-                        self.protocol.name()
-                    ),
-                ));
-            }
-            // From here the handshake counts as past `hello`: capped, and evicted
-            // at random (with a close the client retries after) beyond the caps.
-            network::mark_hello();
-            let nonce_c = decode::<32>(&nonce_c)?;
-            let nonce_s = identity::random::<32>()?;
-            let endpoint = self.endpoint_key();
-            let signature = self.identity.sign(&statement(
-                SERVER_DOMAIN,
-                self.protocol,
-                &self.slot,
-                &endpoint,
-                &conn.remote_id(),
-                &nonce_c,
-            ));
-            write_frame(
-                &mut send,
-                &Frame::Proof {
-                    signature: hex::encode(signature.to_bytes()),
-                    nonce_s: hex::encode(nonce_s),
-                    client: self.require_client,
-                },
-            )
-            .await?;
-            let peer = if self.require_client {
-                // Stalling after a keyless `hello` must cost the attacker little:
-                // the client frame follows the proof within a few round trips.
-                Some(
-                    tokio::time::timeout(
-                        network::client_deadline(conn),
-                        self.admit(conn, &mut recv, &endpoint, &nonce_s),
-                    )
-                    .await
-                    .context("client sent no proof in time")??,
-                )
-            } else {
-                None
-            };
-            write_frame(&mut send, &Frame::Ready {}).await?;
-            Ok(Handshake { send, recv, peer })
+            let mut handshake = self.until_ready(conn).await?;
+            write_frame(&mut handshake.send, &Frame::Ready {}).await?;
+            Ok(handshake)
         })
         .await
         .context("slot authentication timed out")?
+    }
+
+    /// Runs the handshake up to the client's admission, without `ready`: a busy
+    /// server refuses the admitted client in its place.
+    async fn admit_busy(&self, conn: &Connection, timeout: Duration) -> Result<Handshake> {
+        tokio::time::timeout(timeout, self.until_ready(conn))
+            .await
+            .context("slot authentication timed out")?
+    }
+
+    /// The steps before `ready`: `hello`, the server proof, then the client
+    /// proof, the peer book and `--allow` when the server asks for them.
+    async fn until_ready(&self, conn: &Connection) -> Result<Handshake> {
+        // A silent connection holds a handshake slot: it gets less time
+        // than the whole handshake, counted from the end of the transport
+        // handshake and stretched on slow paths.
+        let hello = tokio::time::timeout(network::hello_deadline(conn), async {
+            let (send, mut recv) = conn.accept_bi().await?;
+            Ok::<_, anyhow::Error>((send, read_frame(&mut recv).await?, recv))
+        })
+        .await
+        .context("client sent no hello in time")??;
+        let (mut send, hello, mut recv) = hello;
+        let Frame::Hello {
+            version,
+            slot,
+            nonce_c,
+        } = hello
+        else {
+            bail!("invalid slot message");
+        };
+        // The protocol is judged here, with the slot: a wrong protocol and
+        // a wrong slot get the same answer, which names neither.
+        let protocol = Protocol::from_alpn(conn.alpn());
+        if version != VERSION || slot != self.slot || protocol != Some(self.protocol) {
+            return Err(refuse(
+                conn,
+                WRONG_SLOT,
+                "unknown slot or protocol",
+                format!(
+                    "client asked for slot \"{slot}\" over {}; this server serves slot \"{}\" over {}",
+                    protocol.map_or("an unknown protocol", Protocol::name),
+                    self.slot,
+                    self.protocol.name()
+                ),
+            ));
+        }
+        // From here the handshake counts as past `hello`: capped, and evicted
+        // at random (with a close the client retries after) beyond the caps.
+        network::mark_hello();
+        let nonce_c = decode::<32>(&nonce_c)?;
+        let nonce_s = identity::random::<32>()?;
+        let endpoint = self.endpoint_key();
+        let signature = self.identity.sign(&statement(
+            SERVER_DOMAIN,
+            self.protocol,
+            &self.slot,
+            &endpoint,
+            &conn.remote_id(),
+            &nonce_c,
+        ));
+        write_frame(
+            &mut send,
+            &Frame::Proof {
+                signature: hex::encode(signature.to_bytes()),
+                nonce_s: hex::encode(nonce_s),
+                client: self.require_client,
+            },
+        )
+        .await?;
+        let peer = if self.require_client {
+            // Stalling after a keyless `hello` must cost the attacker little:
+            // the client frame follows the proof within a few round trips.
+            Some(
+                tokio::time::timeout(
+                    network::client_deadline(conn),
+                    self.admit(conn, &mut recv, &endpoint, &nonce_s),
+                )
+                .await
+                .context("client sent no proof in time")??,
+            )
+        } else {
+            None
+        };
+        Ok(Handshake { send, recv, peer })
     }
 
     /// Step 3: the client proves its machine key, then the peer book decides.
@@ -673,6 +688,29 @@ pub async fn accept(
     })
     .await
     .map(|(conn, ())| conn)
+}
+
+/// Like [`accept`] for a single-client server that already has its client:
+/// the handshake stops before `ready`, so the caller's busy close is the only
+/// answer an admitted client gets. Its streams are kept for the caller to drop
+/// after that close; ephemeral servers have none.
+pub async fn accept_busy(
+    server: Option<&Server>,
+    incoming: iroh::endpoint::Incoming,
+    label: &str,
+    handshaking: &mut network::Handshaking,
+) -> Option<(Connection, Option<Handshake>)> {
+    accept_with(incoming, label, handshaking, |conn| async move {
+        match server {
+            Some(server) => Ok(Some(
+                server
+                    .admit_busy(&conn, network::HANDSHAKE_DEADLINE)
+                    .await?,
+            )),
+            None => Ok(None),
+        }
+    })
+    .await
 }
 
 /// Like [`accept`], keeping the handshake stream and the admitted machine for
@@ -1706,6 +1744,52 @@ mod tests {
             }
         });
         admitted
+    }
+
+    /// Replaces the rig's server loop by the busy refusal of a single-client
+    /// server that already serves its client.
+    async fn busy(rig: &mut Rig, reason: &'static [u8]) -> (Endpoint, network::Busy) {
+        // The rig's own accept loop would compete for connections.
+        rig._ep.close().await;
+        let ep = endpoint(
+            Some(rig.remote.address.slot_key(&rig.remote.slot)),
+            all_alpns(),
+        )
+        .await;
+        rig.target = ep.addr();
+        let busy = network::refuse_while_busy_with(&ep, Some(rig.server.clone()), reason);
+        (ep, busy)
+    }
+
+    /// An admitted client of a busy server is refused instead of `ready`: it
+    /// never completes the handshake, and the refusal names the busy reason.
+    #[test]
+    fn a_busy_server_refuses_admitted_clients_before_ready() {
+        for (protocol, reason, expected) in [
+            (
+                Protocol::Pipe,
+                network::BUSY_REASON,
+                "nas is already serving another client; try again later",
+            ),
+            (
+                Protocol::Chat,
+                network::CHAT_BUSY_REASON,
+                "nas is in a chat session with another participant; try again later",
+            ),
+        ] {
+            in_home(|| async {
+                let mut rig = Rig::new(protocol, protocol.default_slot(), &["all"]).await;
+                let (ep, _busy) = busy(&mut rig, reason).await;
+                let client = endpoint(None, vec![]).await;
+                // Ready used to precede the close: a race the client sometimes won.
+                for _ in 0..10 {
+                    let error = rig.connect(&client, protocol).await.unwrap_err();
+                    assert_eq!(error, expected);
+                }
+                client.close().await;
+                ep.close().await;
+            });
+        }
     }
 
     /// Mute connections fill the handshake budget; the oldest are evicted for

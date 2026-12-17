@@ -791,14 +791,16 @@ pub fn refuse_while_busy_with(
                     };
                     let server = server.clone();
                     tasks.spawn(async move {
-                        let admitted = crate::slot::accept(
+                        let admitted = crate::slot::accept_busy(
                             server.as_deref(),
                             incoming,
                             "busy",
                             &mut handshaking,
                         )
                         .await;
-                        if let Some(conn) = admitted {
+                        // The handshake streams stay open until the close:
+                        // dropped first, they would end the stream cleanly.
+                        if let Some((conn, _handshake)) = admitted {
                             conn.close(BUSY.into(), reason);
                         }
                     });
