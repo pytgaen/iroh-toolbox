@@ -54,7 +54,7 @@ Pair once with a code, then reach a machine by name.
 
 ## Install
 
-Linux:
+Linux and macOS (Apple silicon):
 
 ```sh
 curl -fsSL https://github.com/pytgaen/iroh-toolbox/releases/latest/download/install.sh | sh
@@ -83,6 +83,7 @@ each archive on its native platform for every tagged release.
 | Platform | Release archive |
 | --- | --- |
 | Linux x86_64 | `iroh-toolbox-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` |
+| macOS arm64 (Apple silicon, macOS 11+) | `iroh-toolbox-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
 | Windows x86_64 | `iroh-toolbox-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
 
 Each archive contains the executable, an offline quick start, build provenance
@@ -101,8 +102,8 @@ cargo install --path . --locked
 ```
 
 This installs `iroh-toolbox` in Cargo's bin directory, with every feature. This
-is the way to install it on macOS: no prebuilt archive is published and CI does
-not test macOS yet.
+is the way to install it on Intel Macs and other platforms without a prebuilt
+archive.
 
 ## Quick start
 

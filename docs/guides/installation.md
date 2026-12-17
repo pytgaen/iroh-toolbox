@@ -7,7 +7,7 @@ The install scripts download the archive for your platform from the latest
 release's SHA-256 manifest, and install the executable. No Rust or Python
 installation is needed.
 
-### Linux
+### Linux and macOS
 
 ```sh
 curl -fsSL https://github.com/pytgaen/iroh-toolbox/releases/latest/download/install.sh | sh
@@ -33,8 +33,9 @@ curl -fsSL https://github.com/pytgaen/iroh-toolbox/releases/latest/download/inst
 
 `IROH_TOOLBOX_INSTALL_DIR` also selects the directory. The script needs `curl`
 or `wget`, `tar`, and `sha256sum`, `shasum` or `openssl`. It supports Linux
-x86_64; other platforms, macOS included, need a
-[source build](#build-from-source).
+x86_64 and macOS 11 or later on Apple silicon, where it installs the
+`aarch64-apple-darwin` build, also from a terminal running under Rosetta. Other
+platforms, Intel Macs included, need a [source build](#build-from-source).
 
 ### Windows
 
@@ -99,12 +100,13 @@ each one and exercises the extracted archive on its native platform:
 | Platform | Archive |
 | --- | --- |
 | Linux x86_64 | `iroh-toolbox-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` |
+| macOS arm64 (Apple silicon, macOS 11+) | `iroh-toolbox-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
 | Windows x86_64 | `iroh-toolbox-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
 
 Each archive contains the executable, `LICENSE.txt`, `NOTICE.txt` (word list
 attribution), an offline `QUICKSTART.txt` and `BUILD.json` recording its version,
 target, commit, dirty-checkout status and executable hash. No Rust or Python
-installation is needed to run the prebuilt command. macOS and other
+installation is needed to run the prebuilt command. Intel Macs and other
 architectures currently require a source build.
 
 Download the release's `iroh-toolbox-vX.Y.Z-sha256sums.txt` alongside the selected
@@ -118,6 +120,24 @@ install -m 755 ./iroh-toolbox "$HOME/.local/bin/iroh-toolbox"
 export PATH="$HOME/.local/bin:$PATH"
 iroh-toolbox --version
 ```
+
+On macOS, check the archive's entry in the manifest with `shasum`, then
+install it the same way:
+
+```sh
+grep aarch64-apple-darwin.tar.gz iroh-toolbox-vX.Y.Z-sha256sums.txt | shasum -a 256 --check
+tar -xzf iroh-toolbox-vX.Y.Z-aarch64-apple-darwin.tar.gz
+mkdir -p "$HOME/.local/bin"
+install -m 755 ./iroh-toolbox "$HOME/.local/bin/iroh-toolbox"
+export PATH="$HOME/.local/bin:$PATH"
+iroh-toolbox --version
+```
+
+The macOS executable is not notarized by Apple. The install script and `curl`
+leave no quarantine mark, but a browser download does: if macOS refuses to run
+the extracted command because it cannot check it, remove the mark from the
+installed copy with
+`xattr -d com.apple.quarantine "$HOME/.local/bin/iroh-toolbox"`.
 
 On Windows, compare the following hash with the exact archive's entry in the
 manifest:
@@ -136,8 +156,9 @@ Set-Location .\iroh-toolbox
 
 Put `iroh-toolbox.exe` in a tools directory and add that directory to your user
 PATH via **Edit environment variables for your account**, then reopen the
-terminal. On Linux, add `$HOME/.local/bin` to PATH in your shell profile for
-future terminals. Try `iroh-toolbox --version` before the
+terminal. On Linux and macOS, add `$HOME/.local/bin` to PATH in your shell
+profile (`~/.zshrc` with the default macOS shell) for future terminals. Try
+`iroh-toolbox --version` before the
 [first folder or service walkthrough](quick-start.md).
 
 Obtain the archive and checksum from the same trusted release: a checksum
@@ -163,8 +184,8 @@ pairing. A source build needs:
   Line Tools on macOS (`xcode-select --install`), or the Visual Studio C++ build
   tools and Windows SDK on Windows.
 
-macOS has no prebuilt archive: build from source. The code supports it, but CI
-does not test macOS yet.
+Intel Macs have no prebuilt archive: build from source. CI tests and packages
+macOS on Apple silicon only.
 
 ```sh
 git clone https://github.com/pytgaen/iroh-toolbox
