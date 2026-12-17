@@ -11,23 +11,29 @@ Download the archive and the release's iroh-toolbox-<label>-sha256sums.txt
 manifest from the same release. Verify before extracting. On Linux, in the
 download directory:
   sha256sum --check --ignore-missing iroh-toolbox-<label>-sha256sums.txt
+On macOS:
+  grep <target>.tar.gz iroh-toolbox-<label>-sha256sums.txt | shasum -a 256 -c
 On Windows PowerShell:
   Get-FileHash .\iroh-toolbox-<label>-<target>.zip -Algorithm SHA256
 Compare all 64 hexadecimal characters with the archive's entry in the manifest.
 A local -dev build comes with a .sha256 file next to its archive instead.
 Checksums detect changed downloads; obtain both files from a trusted source.
 
-Extract the archive. Put the executable in a directory on PATH. On Linux:
+Extract the archive. Put the executable in a directory on PATH. On Linux and
+macOS:
   mkdir -p "$HOME/.local/bin"
   install -m 755 ./iroh-toolbox "$HOME/.local/bin/iroh-toolbox"
-Add that directory to PATH if necessary. On Windows, put iroh-toolbox.exe in a
-chosen tools directory and add that directory to your user PATH, then reopen
-the terminal. No Rust or Python installation is needed to run the toolbox.
+Add that directory to PATH if necessary. The macOS executable is not
+notarized: if macOS refuses to run a copy downloaded with a browser, run
+  xattr -d com.apple.quarantine "$HOME/.local/bin/iroh-toolbox"
+On Windows, put iroh-toolbox.exe in a chosen tools directory and add that
+directory to your user PATH, then reopen the terminal. No Rust or Python
+installation is needed to run the toolbox.
   iroh-toolbox --version
 
 To install or update on another machine without downloading by hand, run the
 install script, which performs the same checks:
-  Linux:       curl -fsSL https://github.com/pytgaen/iroh-toolbox/releases/latest/download/install.sh | sh
+  Linux/macOS: curl -fsSL https://github.com/pytgaen/iroh-toolbox/releases/latest/download/install.sh | sh
   PowerShell:  irm https://github.com/pytgaen/iroh-toolbox/releases/latest/download/install.ps1 | iex
 
 FIRST FOLDER (two machines, A and B)
@@ -131,11 +137,11 @@ the default public relay registration. Use --relay-only on both peers to force
 relayed traffic.
 Your own relay is optional. To use one, configure its URL and access token on
 both machines instead of the public defaults:
-  Linux: export IROH_TOOLBOX_RELAY="https://relay.example.com"
-         export IROH_TOOLBOX_TOKEN="your-token"
-  PowerShell: $env:IROH_TOOLBOX_RELAY = "https://relay.example.com"
-              $env:IROH_TOOLBOX_TOKEN = "your-token"
-  Both: iroh-toolbox relay check
+  Linux/macOS: export IROH_TOOLBOX_RELAY="https://relay.example.com"
+               export IROH_TOOLBOX_TOKEN="your-token"
+  PowerShell:  $env:IROH_TOOLBOX_RELAY = "https://relay.example.com"
+               $env:IROH_TOOLBOX_TOKEN = "your-token"
+  Both:        iroh-toolbox relay check
 Suggested commands never transfer relay tokens. Authentication denial calls
 for a token accepted by the relay; a timeout alone does not prove a bad token.
 Without any relay, once paired, a tunnel, pipe, inbox, share or chat by name

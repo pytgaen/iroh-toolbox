@@ -145,7 +145,7 @@ records user-visible changes and known limitations.
 Automated tests run the native CLI over real local sockets. Slots, files and
 chat between paired machines run over direct loopback connections; code
 pairing, slots and private-relay scenarios also run through a local official
-relay, on Linux and Windows; every release archive is installed with its
-install script before publication. Transfers across separate networks and deployed HTTPS relay
-proxies are outside the automated suite: mention your environment when you open
-an issue.
+relay, on Linux, macOS (Apple silicon) and Windows; every release archive is
+installed with its install script before publication. Transfers across separate
+networks and deployed HTTPS relay proxies are outside the automated suite:
+mention your environment when you open an issue.

@@ -3,11 +3,12 @@
 The GitHub Actions workflow runs on demand (manual runs) and for release tags. It reads the development Rust version from `mise.toml` and the
 minimum version from `Cargo.toml`. Jobs check formatting, Clippy, dependency
 advisories/licenses/sources, the minimum Rust version, strict documentation
-builds, the generated CLI reference, and tests on Linux and Windows.
-Builds then use Zig and cargo-zigbuild for `x86_64-unknown-linux-musl` and native
-MSVC for `x86_64-pc-windows-msvc`, with Cargo caching. macOS is neither tested
-nor built until the project is stable or public: its runners cost ten times the
-minutes of a private repository.
+builds, the generated CLI reference, and tests on Linux, macOS (Apple silicon)
+and Windows. Builds then use Zig and cargo-zigbuild for
+`x86_64-unknown-linux-musl`, a native Apple silicon runner for
+`aarch64-apple-darwin` and native MSVC for `x86_64-pc-windows-msvc`, with Cargo
+caching. The macOS build sets `MACOSX_DEPLOYMENT_TARGET=11.0` and checks the
+executable's architecture and minimum macOS version with `lipo` and `otool`.
 
 After checks pass, CI uploads the versioned archives and SHA-256 checksums to the
 run's **Artifacts** section for 14 days. Pushing a stable `vX.Y.Z` tag runs those
@@ -17,7 +18,7 @@ changelog notes finalized in a dedicated release commit. During development,
 use the target `notes/changelog-X.Y.Z.md` draft and preview it with
 `python scripts/release-notes.py vX.Y.Z --draft`; the public changelog is reserved
 for released versions. See the [release preparation guide](contributing.md#release-preparation).
-Linux and Windows test jobs also build the pinned official
+Linux, macOS and Windows test jobs also build the pinned official
 `iroh-relay 1.4.1` and run the private-relay scenario as a required separate step.
 
 ```sh
@@ -74,8 +75,8 @@ relay from `IROH_TEST_RELAY_BINARY`, sends a folder with a one-use code, then pa
 two machines with separate `IROH_TOOLBOX_HOME` directories (it writes both
 `peers.toml`, since `pair` needs a terminal) and fetches a page through
 `tunnel tcp connect peer:a/web`. CI uses the same packaging and smoke scenarios on
-Linux musl and Windows MSVC before uploading artifacts; each build job
-installs the pinned relay first.
+Linux musl, macOS arm64 and Windows MSVC before uploading artifacts; each build
+job installs the pinned relay first.
 
 ```sh
 mise run dist

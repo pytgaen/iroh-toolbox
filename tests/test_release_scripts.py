@@ -163,7 +163,7 @@ class ArchiveSmokeTests(unittest.TestCase):
                 smoke_archive.start_relay(Path(temporary), {})
 
 
-@unittest.skipIf(os.name == "nt", "install.sh targets Linux")
+@unittest.skipIf(os.name == "nt", "install.sh targets Linux and macOS")
 class InstallScriptTests(unittest.TestCase):
     """install.sh against a local server shaped like GitHub release downloads."""
 
@@ -184,14 +184,22 @@ class InstallScriptTests(unittest.TestCase):
             with executable.open("rb") as content:
                 archive.addfile(entry, content)
         self.published = "iroh-toolbox-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
-        smoke_install.publish(self.release, "v0.1.0", [(self.archive, self.published)])
+        smoke_install.publish(self.release, "v0.1.0", [
+            (self.archive, self.published),
+            (self.archive, "iroh-toolbox-v0.1.0-aarch64-apple-darwin.tar.gz"),
+        ])
 
-    def install(self, *args, platform=("Linux", "x86_64"), tag="v0.1.0", path=None, base_url=None):
+    def install(self, *args, platform=("Linux", "x86_64"), apple_silicon=False, tag="v0.1.0", path=None,
+                base_url=None):
         tools = self.root / "tools"
         tools.mkdir(exist_ok=True)
         uname = tools / "uname"
         uname.write_text(f'#!/bin/sh\ncase "$1" in -s) echo {platform[0]} ;; -m) echo {platform[1]} ;; esac\n')
         uname.chmod(0o755)
+        # hw.optional.arm64 is 1 on Apple silicon, Rosetta included.
+        sysctl = tools / "sysctl"
+        sysctl.write_text(f'#!/bin/sh\necho {int(apple_silicon)}\n')
+        sysctl.chmod(0o755)
         with smoke_install.release_server(self.release, tag) as url:
             env = {"HOME": str(self.home), "PATH": f"{tools}:{path or os.environ['PATH']}",
                    "IROH_TOOLBOX_INSTALL_BASE_URL": base_url or url}
@@ -233,7 +241,7 @@ class InstallScriptTests(unittest.TestCase):
             (dict(args=["--version", "v9.9.9"]), "release v9.9.9 not found"),
             (dict(args=["--version", "latest"]), "invalid version"),
             (dict(platform=("Linux", "aarch64")), "no release archive for Linux aarch64"),
-            (dict(platform=("Darwin", "arm64")), "no release archive for macOS (Darwin arm64)"),
+            (dict(platform=("Darwin", "x86_64")), "no release archive for macOS x86_64 (Intel)"),
             (dict(platform=("MINGW64_NT-10.0", "x86_64")), "use install.ps1"),
             (dict(tag=None), "no published release found"),
         ]
@@ -243,6 +251,15 @@ class InstallScriptTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
         self.assertFalse((self.home / ".local/bin/iroh-toolbox").exists())
+
+    def test_installs_the_apple_silicon_archive_on_macos(self):
+        for name, options in [("arm64", dict(platform=("Darwin", "arm64"), apple_silicon=True)),
+                              ("Rosetta", dict(platform=("Darwin", "x86_64"), apple_silicon=True))]:
+            with self.subTest(name):
+                result = self.install(**options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("platform   aarch64-apple-darwin", result.stdout)
+                self.assertTrue(os.access(self.home / ".local/bin/iroh-toolbox", os.X_OK))
 
     def test_refuses_plain_http_outside_loopback(self):
         for base_url in ["http://example.com/releases", "http://localhost:1@example.com/releases",

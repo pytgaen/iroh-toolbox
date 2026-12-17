@@ -141,9 +141,10 @@ These settings carry the release guarantees; change them only deliberately.
 
 - **`main` ruleset**: pull request required, squash merge only, linear history,
   signed commits, no force push or deletion. Required checks: `Lint`,
-  `Test (ubuntu-latest)`, `Test (windows-latest)`, `Minimum Rust`,
-  `Advisories, licenses and sources`, `Documentation`,
-  `Build x86_64-unknown-linux-musl` and `Build x86_64-pc-windows-msvc`. A
+  `Test (ubuntu-latest)`, `Test (macos-latest)`, `Test (windows-latest)`,
+  `Minimum Rust`, `Advisories, licenses and sources`, `Documentation`,
+  `Build x86_64-unknown-linux-musl`, `Build aarch64-apple-darwin` and
+  `Build x86_64-pc-windows-msvc`. A
   repository admin can bypass it only from a pull request, by explicitly
   ticking the bypass option when merging. Because CI runs only on manual
   dispatch, and dispatched runs never satisfy a pull request's required checks,

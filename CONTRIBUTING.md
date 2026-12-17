@@ -25,7 +25,8 @@ requirement must update it deliberately.
 
 Tests exercise real local sockets. Scenarios that need a relay or a real
 terminal are ignored by the ordinary suite and run separately, locally and in
-Linux/Windows CI. Build the pinned official relay once, then run them:
+Linux, macOS and Windows CI. Build the pinned official relay once, then run
+them:
 
 ```sh
 mise run test:relay:install
@@ -63,7 +64,7 @@ mise run docs:cli
 python scripts/generate-cli-reference.py --check
 ```
 
-Linux and Windows CI check this reference against the compiled command.
+Linux, macOS and Windows CI check this reference against the compiled command.
 
 ### Publish to GitHub Pages
 

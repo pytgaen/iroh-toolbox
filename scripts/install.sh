@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install iroh-toolbox from a GitHub release on Linux.
+# Install iroh-toolbox from a GitHub release on Linux or macOS.
 #
 #   curl -fsSL https://github.com/pytgaen/iroh-toolbox/releases/latest/download/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --version v0.1.0 --bin-dir /usr/local/bin
@@ -22,7 +22,8 @@ Options:
                      or ~/.local/bin)
   -h, --help         Show this help
 
-Supported platform: Linux x86_64. Windows uses install.ps1.
+Supported platforms: Linux x86_64 and macOS on Apple silicon (arm64).
+Windows uses install.ps1.
 EOF
 }
 
@@ -44,7 +45,15 @@ detect_target() {
             esac
             ;;
         Darwin)
-            fail "no release archive for macOS ($os $arch); $source_build"
+            # A terminal running under Rosetta reports x86_64 on Apple silicon:
+            # install the native build there too.
+            if [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ]; then
+                arch=arm64
+            fi
+            case "$arch" in
+                arm64 | aarch64) echo aarch64-apple-darwin ;;
+                *) fail "no release archive for macOS $arch (Intel); $source_build" ;;
+            esac
             ;;
         MINGW* | MSYS* | CYGWIN*)
             fail "on Windows, use install.ps1 from PowerShell"

@@ -70,7 +70,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          for target in x86_64-unknown-linux-musl.tar.gz x86_64-pc-windows-msvc.zip; do
+          for target in x86_64-unknown-linux-musl.tar.gz aarch64-apple-darwin.tar.gz x86_64-pc-windows-msvc.zip; do
             asset="iroh-toolbox-$RELEASE_TAG-$target"
             test -f "$asset"
             sha256sum --check "$asset.sha256"

@@ -74,9 +74,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS runners cost 10x the minutes of a private repository: off
-        # until the project is stable or public.
-        os: [ubuntu-latest, windows-latest]
+        # macos-latest is Apple silicon (arm64), the platform of the macOS archive.
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -196,6 +195,11 @@ jobs:
             cross: true
             binary: iroh-toolbox
             ext: tar.gz
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            cross: false
+            binary: iroh-toolbox
+            ext: tar.gz
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             cross: false
@@ -233,9 +237,18 @@ jobs:
         run: |
           ulimit -n 65536
           cargo zigbuild --locked --release --target "$BUILD_TARGET"
-      - name: Build native Windows
+      - name: Build native macOS or Windows
         if: ${{ !matrix.cross }}
+        env:
+          # Oldest macOS the archive runs on; other targets ignore it.
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --locked --release --target "$BUILD_TARGET"
+      - name: Check macOS architecture and minimum version
+        if: runner.os == 'macOS'
+        run: |
+          binary_path="target/$BUILD_TARGET/release/$BINARY"
+          test "$(lipo -archs "$binary_path")" = arm64
+          otool -l "$binary_path" | grep -A4 LC_BUILD_VERSION | grep -Eq '^ *minos 11\.0$'
       - name: Check release CLI
         run: |
           binary_path="target/$BUILD_TARGET/release/$BINARY"
