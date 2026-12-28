@@ -3,6 +3,7 @@ mod progress;
 mod bench;
 mod chat;
 mod cli;
+mod completions;
 mod config;
 mod files;
 #[cfg(test)]
@@ -35,8 +36,14 @@ const DEFAULT_MAX_BYTES: u64 = 10 << 30;
 /// Payload limit per offer of an inbox, which paired machines fill unattended.
 const INBOX_MAX_BYTES: u64 = 1 << 30;
 
+fn main() {
+    // Before the runtime: a shell waits for the candidates of the Tab key.
+    completions::answer();
+    start();
+}
+
 #[tokio::main(worker_threads = 2)]
-async fn main() {
+async fn start() {
     let cli = Cli::parse();
     progress::init(cli.options.verbose);
     // Offline ticket inspection must not read config or open sockets.
@@ -50,10 +57,11 @@ async fn main() {
         }
         return;
     }
-    // The machine identity is local: no configuration or network needed.
+    // These commands are local: no configuration or network needed.
     let local = match &cli.command {
         Command::Id { command, json } => Some(machine_id(command.as_ref(), *json)),
         Command::Peers { command, json } => Some(manage_peers(command.as_ref(), *json)),
+        Command::Completions { shell } => Some(completions::print(*shell)),
         _ => None,
     };
     if let Some(result) = local {
@@ -735,7 +743,10 @@ async fn run(command: Command, settings: &config::Settings) -> Result<()> {
                 },
             ..
         } => streams::http_connect(settings, &target, &bind, &addr).await,
-        Command::Ticket { .. } | Command::Id { .. } | Command::Peers { .. } => {
+        Command::Ticket { .. }
+        | Command::Id { .. }
+        | Command::Peers { .. }
+        | Command::Completions { .. } => {
             unreachable!("offline command handled before configuration")
         }
     }

@@ -36,6 +36,14 @@ install script, which performs the same checks:
   Linux/macOS: curl -fsSL https://github.com/pytgaen/iroh-toolbox/releases/latest/download/install.sh | sh
   PowerShell:  irm https://github.com/pytgaen/iroh-toolbox/releases/latest/download/install.ps1 | iex
 
+To complete commands, options, paths and paired machines with the Tab key, add
+the line for your shell to its profile, then open a new terminal:
+  Bash:        source <(iroh-toolbox completions bash)
+  Bash 3.2:    eval "$(iroh-toolbox completions bash)"      (macOS)
+  Zsh:         source <(iroh-toolbox completions zsh)       (after compinit)
+  Fish:        iroh-toolbox completions fish | source
+  PowerShell:  iroh-toolbox completions powershell | Out-String | Invoke-Expression
+
 FIRST FOLDER (two machines, A and B)
 Both machines need the executable. Work in writable directories. Create a
 non-empty folder named my-folder on A containing a text file hello.txt.

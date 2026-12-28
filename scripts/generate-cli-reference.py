@@ -21,7 +21,7 @@ commands = [
     ["tunnel", "http", "serve"], ["tunnel", "http", "connect"], ["relay", "check"],
     ["ping", "serve"], ["ping", "connect"], ["bench", "serve"], ["bench", "connect"],
     ["ticket", "inspect"], ["pair"], ["id"], ["id", "rotate"],
-    ["peers"], ["peers", "rename"], ["peers", "rm"],
+    ["peers"], ["peers", "rename"], ["peers", "rm"], ["completions"],
 ]
 text = (
     "# CLI reference\n\n"

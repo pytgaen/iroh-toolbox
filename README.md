@@ -73,6 +73,10 @@ your user PATH. No Rust or Python installation is needed. See
 [installation](docs/guides/installation.md) for options, reading the script before
 running it, updates and uninstallation.
 
+The Tab key can complete commands, options, paths and your paired machines in
+Bash, Zsh, Fish and PowerShell: see
+[shell completion](docs/guides/installation.md#shell-completion).
+
 ### Release archives
 
 To install by hand, download the archive for your platform and the

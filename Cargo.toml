@@ -14,6 +14,8 @@ blake3 = "1"
 chacha20poly1305 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
+# Exact version: the completion engine that lists paired machines is unstable.
+clap_complete = { version = "=4.6.12", features = ["unstable-dynamic"] }
 # Already in the dependency tree (reedline): the form of `chat --auto-cmd`.
 crossterm = "0.29"
 curve25519-dalek = "5"

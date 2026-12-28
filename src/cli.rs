@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum, ValueHint};
+
+use crate::completions;
 
 #[derive(Parser)]
 #[command(
@@ -21,7 +23,7 @@ pub struct Cli {
 #[command(next_help_heading = "Global options")]
 pub struct Options {
     /// TOML configuration file (or IROH_TOOLBOX_CONFIG).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_hint = ValueHint::FilePath)]
     pub config: Option<PathBuf>,
     /// Use only this relay instead of iroh's public relays (or IROH_TOOLBOX_RELAY).
     #[arg(long, global = true)]
@@ -51,7 +53,7 @@ pub enum Command {
         /// File or directory to send.
         path: PathBuf,
         /// peer:NAME[/SLOT] of a paired machine running `receive --inbox` (default slot: inbox); omit to print a one-use code.
-        #[arg(conflicts_with_all = ["peers_only", "share", "allow", "slot", "port"])]
+        #[arg(conflicts_with_all = ["peers_only", "share", "allow", "slot", "port"], add = completions::peer_targets())]
         target: Option<String>,
         /// Direct address HOST:PORT of the inbox, as printed by it; repeat for several. Required with --direct-only.
         #[arg(
@@ -68,7 +70,7 @@ pub enum Command {
         #[arg(long, requires = "peer_offer")]
         share: bool,
         /// Offer the files to these paired machines only (repeatable or comma-separated), or `all`; implies --peers-only.
-        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        #[arg(long, value_name = "NAME", value_delimiter = ',', add = completions::allowed_peers())]
         allow: Vec<String>,
         /// With --peers-only or --allow: slot to serve (default: send); receivers use peer:NAME/SLOT.
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "", requires = "peer_offer")]
@@ -93,7 +95,7 @@ pub enum Command {
     /// Receive files with the code printed by `send`, or as an inbox for paired machines; verify BLAKE3 integrity.
     Receive {
         /// code:WORDS printed by `send` (`code:` or nothing asks for the words on the terminal), or peer:NAME[/SLOT] of a paired machine running `send PATH --peers-only` (default slot: send).
-        #[arg(conflicts_with_all = ["inbox", "once", "allow", "slot", "port"])]
+        #[arg(conflicts_with_all = ["inbox", "once", "allow", "slot", "port"], add = completions::peer_targets())]
         target: Option<String>,
         /// With peer:NAME: direct address HOST:PORT of the sender, as printed by it; repeat for several. Required with --direct-only.
         #[arg(
@@ -110,7 +112,7 @@ pub enum Command {
         #[arg(long, requires = "inbox")]
         once: bool,
         /// With --inbox: accept only these paired machines (repeatable or comma-separated), or `all`.
-        #[arg(long, value_name = "NAME", value_delimiter = ',', requires = "inbox")]
+        #[arg(long, value_name = "NAME", value_delimiter = ',', add = completions::allowed_peers(), requires = "inbox")]
         allow: Vec<String>,
         /// With --inbox: slot to serve (default: inbox); senders use peer:NAME/SLOT.
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "", requires = "inbox")]
@@ -121,7 +123,7 @@ pub enum Command {
         #[command(flatten)]
         pairing: crate::pairing::Options,
         /// Destination directory; received files and folders are published inside it.
-        #[arg(long, default_value = ".")]
+        #[arg(long, default_value = ".", value_hint = ValueHint::DirPath)]
         output: PathBuf,
         /// Payload limit: bytes or integer B, kB, MB, GB, TB, KiB, MiB, GiB, TiB (default: 10GiB, 1GiB per offer with --inbox).
         #[arg(long, value_parser = byte_size)]
@@ -210,6 +212,11 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the script that completes commands, options, paths and paired machines in a shell.
+    Completions {
+        /// Shell whose profile loads the script; for Bash: source <(iroh-toolbox completions bash).
+        shell: completions::Shell,
+    },
 }
 
 #[derive(Subcommand)]
@@ -236,6 +243,7 @@ pub enum PeersCommand {
     /// Change the local name of a paired machine.
     Rename {
         /// Current local name.
+        #[arg(add = completions::peer_names())]
         old: String,
         /// New local name: 1 to 32 lowercase letters, digits or hyphens.
         new: String,
@@ -243,6 +251,7 @@ pub enum PeersCommand {
     /// Remove a paired machine; its next peer connection here is refused (open sessions and chat codes are unaffected).
     Rm {
         /// Local name of the machine to remove.
+        #[arg(add = completions::peer_names())]
         name: String,
     },
 }
@@ -304,7 +313,7 @@ pub struct ChatServeOptions {
     #[arg(long)]
     pub peers_only: bool,
     /// Admit only these paired machines (repeatable or comma-separated), or `all` for every paired machine; implies --peers-only: no code.
-    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    #[arg(long, value_name = "NAME", value_delimiter = ',', add = completions::allowed_peers())]
     pub allow: Vec<String>,
     /// Slot that paired machines join with peer:NAME/SLOT (default: chat).
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
@@ -319,6 +328,7 @@ pub struct ChatServeOptions {
 #[derive(Args)]
 pub struct ChatConnectOptions {
     /// code:WORDS printed by `chat serve` (`code:` asks for the words on the terminal), or peer:NAME[/SLOT] of a paired machine running `chat serve` (default slot: chat).
+    #[arg(add = completions::peer_targets())]
     pub target: String,
     /// With peer:NAME: direct address HOST:PORT of the chat, as printed by it; repeat for several. Required with --direct-only.
     #[arg(long, value_name = "HOST:PORT")]
@@ -416,7 +426,7 @@ pub enum PingCommand {
         #[arg(long)]
         peers_only: bool,
         /// With --peers-only, narrow to these paired machines (repeatable or comma-separated), or `all`; implies --peers-only.
-        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        #[arg(long, value_name = "NAME", value_delimiter = ',', add = completions::allowed_peers())]
         allow: Vec<String>,
         /// Fix the UDP port of the server endpoint (firewall rules, --direct-only).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -425,6 +435,7 @@ pub enum PingCommand {
     /// Ping a server and report round trips and the connection path.
     Connect {
         /// Ticket printed by the server, or peer:NAME[/SLOT] (default slot: ping).
+        #[arg(add = completions::peer_targets())]
         target: String,
         /// Direct address HOST:PORT of the server, as printed by it; repeat for several. Required with --direct-only.
         #[arg(long, value_name = "HOST:PORT")]
@@ -468,7 +479,7 @@ pub enum BenchCommand {
         #[arg(long)]
         peers_only: bool,
         /// With --peers-only, narrow to these paired machines (repeatable or comma-separated), or `all`; implies --peers-only.
-        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        #[arg(long, value_name = "NAME", value_delimiter = ',', add = completions::allowed_peers())]
         allow: Vec<String>,
         /// Fix the UDP port of the server endpoint (firewall rules, --direct-only).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -477,6 +488,7 @@ pub enum BenchCommand {
     /// Measure upload and download throughput with a server.
     Connect {
         /// Ticket printed by the server, or peer:NAME[/SLOT] (default slot: bench).
+        #[arg(add = completions::peer_targets())]
         target: String,
         /// Direct address HOST:PORT of the server, as printed by it; repeat for several. Required with --direct-only.
         #[arg(long, value_name = "HOST:PORT")]
@@ -510,7 +522,7 @@ pub enum PipeCommand {
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_value = "pipe", default_missing_value = "pipe")]
         slot: String,
         /// Paired machines to serve (repeatable or comma-separated), or `all` for every paired machine. Required.
-        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        #[arg(long, value_name = "NAME", value_delimiter = ',', add = completions::allowed_peers())]
         allow: Vec<String>,
         /// Fix the UDP port of the server endpoint (firewall rules, --direct-only).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -519,6 +531,7 @@ pub enum PipeCommand {
     /// Connect stdin/stdout to a paired machine running `pipe serve`.
     Connect {
         /// peer:NAME[/SLOT] of a paired machine (default slot: pipe).
+        #[arg(add = completions::peer_targets())]
         target: String,
         /// Direct address HOST:PORT of the server, as printed by it; repeat for several. Required with --direct-only.
         #[arg(long, value_name = "HOST:PORT")]
@@ -548,6 +561,7 @@ pub enum HttpCommand {
     /// Serve a folder, read-only, to paired machines.
     Serve {
         /// Folder to serve, read-only; to forward a running web server, use `tunnel tcp serve`.
+        #[arg(value_hint = ValueHint::DirPath)]
         path: PathBuf,
         /// Serve a static site: folders open their index.html, pages run their scripts, 404.html answers missing pages.
         #[arg(long)]
@@ -562,7 +576,7 @@ pub enum HttpCommand {
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_value = "http", default_missing_value = "http")]
         slot: String,
         /// Paired machines to serve (repeatable or comma-separated), or `all` for every paired machine. Required.
-        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        #[arg(long, value_name = "NAME", value_delimiter = ',', add = completions::allowed_peers())]
         allow: Vec<String>,
         /// Fix the UDP port of the server endpoint (firewall rules, --direct-only).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -571,6 +585,7 @@ pub enum HttpCommand {
     /// Open a paired machine's folder in your browser through a local address.
     Connect {
         /// peer:NAME[/SLOT] of a paired machine (default slot: http).
+        #[arg(add = completions::peer_targets())]
         target: String,
         /// Direct address HOST:PORT of the server, as printed by it; repeat for several. Required with --direct-only.
         #[arg(long, value_name = "HOST:PORT")]
@@ -595,7 +610,7 @@ pub enum TcpCommand {
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_value = "tunnel", default_missing_value = "tunnel")]
         slot: String,
         /// Paired machines to serve (repeatable or comma-separated), or `all` for every paired machine. Required.
-        #[arg(long, value_name = "NAME", value_delimiter = ',')]
+        #[arg(long, value_name = "NAME", value_delimiter = ',', add = completions::allowed_peers())]
         allow: Vec<String>,
         /// Fix the UDP port of the server endpoint (firewall rules, --direct-only).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
@@ -604,6 +619,7 @@ pub enum TcpCommand {
     /// Reach a paired machine's TCP services through local ports.
     Connect {
         /// peer:NAME[/SLOT[/SERVICE]] of a paired machine (default slot: tunnel); without SERVICE, every service of the slot.
+        #[arg(add = completions::peer_targets())]
         target: String,
         /// Direct address HOST:PORT of the server, as printed by it; repeat for several. Required with --direct-only.
         #[arg(long, value_name = "HOST:PORT")]

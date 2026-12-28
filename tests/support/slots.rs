@@ -54,6 +54,11 @@ impl Machine {
         }
     }
 
+    /// Its configuration directory, for `IROH_TOOLBOX_HOME`.
+    pub(super) fn home(&self) -> &Path {
+        self.home.path()
+    }
+
     /// Adds `other` to this machine's peer book as `local_name`.
     pub(super) fn pair_with(&self, local_name: &str, other: &Machine) {
         let path = self.home.path().join("peers.toml");
