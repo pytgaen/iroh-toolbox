@@ -51,7 +51,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ needs.toolchain.outputs.rust }}
           components: rustfmt, clippy
@@ -80,10 +80,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ needs.toolchain.outputs.rust }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -92,7 +92,7 @@ jobs:
         shell: bash
         env:
           TEST_RELAY_DIR: ${{ runner.temp }}/iroh-test-relay
-        run: cargo install iroh-relay --version 1.4.1 --locked --features server --debug --root "$TEST_RELAY_DIR"
+        run: cargo install iroh-relay --version 1.7.0 --locked --features server --debug --root "$TEST_RELAY_DIR"
       - name: Verify private relay (required, no silent skip)
         env:
           IROH_TEST_RELAY_BINARY: ${{ runner.temp }}/iroh-test-relay/bin/iroh-relay${{ runner.os == 'Windows' && '.exe' || '' }}
@@ -130,7 +130,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ needs.toolchain.outputs.msrv }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -145,7 +145,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check advisories licenses sources
           arguments: --locked --all-features
@@ -160,7 +160,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ needs.toolchain.outputs.uv }}
       - run: uvx --with-requirements docs/requirements.txt zensical build --strict
@@ -216,10 +216,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: ${{ needs.toolchain.outputs.rust }}
           targets: ${{ matrix.target }}
@@ -228,10 +228,10 @@ jobs:
         if: matrix.cross
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
-          version: 0.15.2
+          version: 0.17.1
       - name: Install cargo-zigbuild
         if: matrix.cross
-        run: cargo install cargo-zigbuild --version 0.22.1 --locked
+        run: cargo install cargo-zigbuild --version 0.25.1 --locked
       - name: Build Linux musl
         if: matrix.cross
         run: |
@@ -264,7 +264,7 @@ jobs:
       - name: Install pinned official private relay for the archive smoke check
         env:
           TEST_RELAY_DIR: ${{ runner.temp }}/iroh-test-relay
-        run: cargo install iroh-relay --version 1.4.1 --locked --features server --debug --root "$TEST_RELAY_DIR"
+        run: cargo install iroh-relay --version 1.7.0 --locked --features server --debug --root "$TEST_RELAY_DIR"
       - name: Verify and exercise extracted archive
         env:
           IROH_TEST_RELAY_BINARY: ${{ runner.temp }}/iroh-test-relay/bin/iroh-relay${{ runner.os == 'Windows' && '.exe' || '' }}

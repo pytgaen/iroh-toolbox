@@ -19,7 +19,7 @@ use the target `notes/changelog-X.Y.Z.md` draft and preview it with
 `python scripts/release-notes.py vX.Y.Z --draft`; the public changelog is reserved
 for released versions. See the [release preparation guide](contributing.md#release-preparation).
 Linux, macOS and Windows test jobs also build the pinned official
-`iroh-relay 1.4.1` and run the private-relay scenario as a required separate step.
+`iroh-relay 1.7.0` and run the private-relay scenario as a required separate step.
 
 ```sh
 mise run test

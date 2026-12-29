@@ -7,7 +7,7 @@
 //!
 //! - **At the relay.** The relay tells the registration it displaces
 //!   `SameEndpointIdConnected`, then `Healthy` once it is active again. iroh
-//!   1.4.1 only logs both, so a `tracing` layer catches them and finds the slot
+//!   1.7.0 only logs both, so a `tracing` layer catches them and finds the slot
 //!   through the span its endpoint was bound in: iroh parents every task of an
 //!   endpoint to the span active at bind time.
 //! - **In DNS** (public relays): the server reads its own record back and
@@ -50,7 +50,7 @@ const SPAN: &str = "slot-endpoint";
 /// iroh's relay transport: its spans lead from the endpoint to the relay
 /// connection, its events carry the relay's status.
 const RELAY_TARGET: &str = "iroh::socket::transports::relay";
-/// How iroh-relay 1.4.1 words the statuses that iroh logs.
+/// How iroh-relay 1.7.0 words the statuses that iroh logs.
 const DISPLACED: &str = "Another endpoint connected with the same endpoint id";
 const HEALTHY: &str = "The connection is healthy";
 

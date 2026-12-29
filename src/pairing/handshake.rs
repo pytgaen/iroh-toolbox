@@ -93,7 +93,7 @@ pub(super) fn check_tag(key: &[u8; 32], parts: &[&[u8]], value: &str) -> bool {
     decode(value, 32).is_ok_and(|bytes| mac(key, parts).verify_slice(&bytes).is_ok())
 }
 
-/// Rejects small-order and mixed-order points, which `spake2` 0.4 accepts
+/// Rejects small-order and mixed-order points, which `spake2` 0.5 accepts
 /// (see notes/spake2-review.md).
 pub(super) fn check_element(message: &[u8], side: u8) -> Result<()> {
     ensure!(

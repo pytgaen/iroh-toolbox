@@ -1,12 +1,8 @@
 [advisories]
 ignore = [
   # Informational: no known flaw and no patched version. chrono shows chat
-  # times and dates; replace it (jiff) with the iroh 1.5 update.
-  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no known flaw; replacement planned with iroh 1.5" },
-  # spake2 0.4.0 still pulls curve25519-dalek 4.1.3. Its faulty AVX-512 backend
-  # only exists in nightly builds; this project builds on stable. Remove with
-  # the first stable spake2 on curve25519-dalek 5.1 or later.
-  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 through spake2 0.4.0: AVX-512 backend unreachable on stable Rust" },
+  # times and dates; replace it (jiff) in its own change.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no known flaw; replacement by jiff planned" },
 ]
 unmaintained = "workspace"
 yanked = "deny"
@@ -20,7 +16,6 @@ allow = [
   "CDLA-Permissive-2.0",
   "ISC",
   "MIT",
-  "MPL-2.0",
   "Unicode-3.0",
   "Unlicense",
   "Zlib",

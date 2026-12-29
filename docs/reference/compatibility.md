@@ -10,7 +10,7 @@ differs is who may ask for it.
 
 ## Protocols
 
-The native engine is pinned to `iroh 1.4.1` and `iroh-blobs 0.104.1` in
+The native engine is pinned to `iroh 1.7.0` and `iroh-blobs 0.105.0` in
 `Cargo.lock`. Every ALPN the toolbox uses:
 
 | ALPN | Used by |

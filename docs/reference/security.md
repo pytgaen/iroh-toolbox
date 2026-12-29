@@ -364,7 +364,7 @@ is refused), so typing leaves no reallocated copy, and the buffer is
 the code password and the pairing keys derived from the shared secret are
 `zeroize`d when dropped too. This is best effort: the `iroh` secret key type that
 holds the machine key while it is in use, and
-the `spake2` 0.4 state (password and ephemeral scalar) cannot be wiped, and
+the `spake2` 0.5 state (password and ephemeral scalar) cannot be wiped, and
 copies made by the allocator or the terminal driver are out of reach. The
 [`spake2` review](https://github.com/pytgaen/iroh-toolbox/blob/main/notes/spake2-review.md)
 lists the last as a known limit. A swap file or hibernation image may still
