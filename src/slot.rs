@@ -2150,7 +2150,9 @@ mod tests {
                     while let Some(incoming) = accepting.accept().await {
                         tokio::spawn(async move {
                             let conn = incoming.await.unwrap();
-                            let _ = conn.accept_bi().await.unwrap();
+                            // Held until the close: dropping them would end the
+                            // stream first, and the client could miss the code.
+                            let _streams = conn.accept_bi().await.unwrap();
                             conn.close(code.into(), b"not paired");
                             conn.closed().await;
                         });
