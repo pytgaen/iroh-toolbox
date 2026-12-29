@@ -2,3 +2,5 @@
 scripts/install.sh text eol=lf
 scripts/verify-release-tag.sh text eol=lf
 scripts/cloud-setup.sh text eol=lf
+# Embedded in the executable and loaded by shells, on Windows too.
+src/completions/* text eol=lf

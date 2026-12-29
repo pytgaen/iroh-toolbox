@@ -218,6 +218,15 @@ impl PeerBook {
         }
     }
 
+    /// The names in the book, for shell completion. Silent and read-only: a
+    /// missing, unreadable or invalid book has none. The owner and mode of the
+    /// file are not checked, since a name is only suggested here: the command
+    /// that uses it reads the book through [`PeerBook::load`].
+    pub fn names() -> Vec<String> {
+        let read = || Self::decode(&fs::read_to_string(path()?)?);
+        read().map_or_else(|_| Vec::new(), |book| book.peers.into_keys().collect())
+    }
+
     fn decode(text: &str) -> Result<Self> {
         let file: BookFile = toml::from_str(text)
             .map_err(|error| anyhow::Error::new(crate::progress::Local(error.to_string())))?;

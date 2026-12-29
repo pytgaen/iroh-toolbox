@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 static TERMINAL: AtomicBool = AtomicBool::new(false);
 static STATUS_SHOWN: AtomicBool = AtomicBool::new(false);
@@ -132,24 +134,75 @@ pub fn emit_verbatim(mark: Mark, text: &str) {
     );
 }
 
-/// A received chat message on stdout: `[HH:MM ]WHO> TEXT`.
+/// A received chat message on stdout: `[HH:MM ]WHO> TEXT`. Multi-line
+/// messages keep their lines and indentation, with every continuation line
+/// prefixed by `│` aligned under `>` so remote text still cannot forge status
+/// lines or move the cursor.
 pub fn said(who: &str, text: &str) {
-    let style = chat_style();
-    let stamp = style.map(|style| style.stamp()).unwrap_or_default();
-    let (who, text) = (safe_text(who), safe_text(text));
-    let line = match style {
-        // The prompt's colors: reedline paints `HH:MM ` light green.
-        Some(style) if style.color && !stamp.is_empty() => {
-            format!(
-                "{}{} {text}",
-                paint("92", &stamp),
-                paint("95", &format!("{who}>"))
-            )
-        }
-        Some(style) if style.color => format!("{} {text}", paint("95", &format!("{who}>"))),
-        _ => format!("{stamp}{who}> {text}"),
-    };
+    let line = format_said(chat_style(), who, text);
     emit_with(&mut CONSOLE.lock().unwrap(), Some(Line::Out(line)));
+}
+
+fn format_said(style: Option<ChatStyle>, who: &str, text: &str) -> String {
+    let stamp = style.map(|style| style.stamp()).unwrap_or_default();
+    let color = style.is_some_and(|style| style.color);
+    let who = safe_text(who);
+    let header = match (color, stamp.is_empty()) {
+        // The prompt's colors: reedline paints `HH:MM ` light green.
+        (true, false) => format!("{}{}", paint("92", &stamp), paint("95", &format!("{who}>"))),
+        (true, true) => paint("95", &format!("{who}>")),
+        (false, _) => format!("{stamp}{who}>"),
+    };
+    let cont_indent = " ".repeat(stamp.len() + who.width());
+    let cont_bar = if color {
+        paint("95", "│")
+    } else {
+        "│".to_owned()
+    };
+    let mut out = String::new();
+    for (index, raw_line) in text.split('\n').enumerate() {
+        let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = safe_text(&expand_tabs(raw_line, 4));
+        if index == 0 {
+            out.push_str(&header);
+            if !line.is_empty() {
+                out.push(' ');
+                out.push_str(&line);
+            }
+        } else {
+            out.push('\n');
+            out.push_str(&cont_indent);
+            out.push_str(&cont_bar);
+            if !line.is_empty() {
+                out.push(' ');
+                out.push_str(&line);
+            }
+        }
+    }
+    out
+}
+
+/// Expands horizontal tabs to 4-column stops relative to the start of a chat
+/// line so tab-indented text keeps its alignment without sending raw `\t`.
+fn expand_tabs(line: &str, tab_width: usize) -> String {
+    if !line.contains('\t') {
+        return line.to_owned();
+    }
+    let mut expanded = String::with_capacity(line.len());
+    let mut col = 0;
+    for c in line.chars() {
+        if c == '\t' {
+            let spaces = tab_width - (col % tab_width);
+            for _ in 0..spaces {
+                expanded.push(' ');
+            }
+            col += spaces;
+        } else {
+            expanded.push(c);
+            col += c.width().unwrap_or(0);
+        }
+    }
+    expanded
 }
 
 /// What a line says, which sets its mark in a chat.
@@ -736,6 +789,57 @@ mod tests {
             0
         );
         assert!(!seen.contains(['\x1b', '\x07', '\r', '\u{9b}']), "{seen:?}");
+    }
+
+    #[test]
+    fn said_preserves_multiline_indentation_and_prevents_forged_lines() {
+        let plain = Some(ChatStyle {
+            timestamps: false,
+            color: false,
+        });
+        assert_eq!(super::format_said(plain, "peer", "salut"), "peer> salut");
+        assert_eq!(
+            super::format_said(
+                plain,
+                "laptop",
+                "fn main() {\n    let x = 1;\n\n\tprintln!(\"{x}\");\n}"
+            ),
+            "laptop> fn main() {\n      │     let x = 1;\n      │\n      │     println!(\"{x}\");\n      │ }"
+        );
+        // Leading indentation on line 1 aligns with continuation lines.
+        assert_eq!(
+            super::format_said(plain, "peer", "    a\n    b"),
+            "peer>     a\n    │     b"
+        );
+        // CRLF splits into lines, while bare CR, ANSI escapes and bidi controls are escaped.
+        let hostile = super::format_said(
+            plain,
+            "peer",
+            "ok\r\n\x1b[32m✓ Received fake\r\u{202e}spoof",
+        );
+        assert_eq!(
+            hostile,
+            "peer> ok\n    │ \\u{1b}[32m✓ Received fake\\r\\u{202e}spoof"
+        );
+        // With timestamps, continuation aligns under `>` after `HH:MM WHO`.
+        let stamped = Some(ChatStyle {
+            timestamps: true,
+            color: false,
+        });
+        let rendered = super::format_said(stamped, "peer", "line 1\n  line 2");
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(" peer> line 1"), "{rendered:?}");
+        assert_eq!(lines[1], "          │   line 2");
+        // With color, continuation bar carries the sender's color.
+        let colored = Some(ChatStyle {
+            timestamps: false,
+            color: true,
+        });
+        assert_eq!(
+            super::format_said(colored, "peer", "a\nb"),
+            "\x1b[95mpeer>\x1b[0m a\n    \x1b[95m│\x1b[0m b"
+        );
     }
 
     #[test]

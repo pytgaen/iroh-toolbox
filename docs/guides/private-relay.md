@@ -25,7 +25,7 @@ machines, codes need no other service.
 - Outbound DNS and HTTPS for image downloads and certificate issuance, plus
   `openssl` on the host to generate a token.
 
-The example pins `n0computer/iroh-relay:v1.4.1` and `caddy:2.11.7-alpine`.
+The example pins `n0computer/iroh-relay:v1.7.0` and `caddy:2.11.9-alpine`.
 Caddy obtains and renews the public TLS certificate. The relay accepts HTTP only
 on a private Docker network; it publishes no host port. QUIC address discovery
 and metrics are disabled, so **no inbound UDP port is needed for this relay**.
@@ -63,14 +63,14 @@ chmod 600 relay.toml
 
 Keep this file private and out of Git. The relay checks `access.shared_token`
 during registration; no separate authentication service is required. See the
-[upstream access-control documentation](https://github.com/n0-computer/iroh/blob/v1.4.1/iroh-relay/README.md#access-control).
+[upstream access-control documentation](https://github.com/n0-computer/iroh/blob/v1.7.0/iroh-relay/README.md#access-control).
 
 Create `compose.yaml`:
 
 ```yaml
 services:
   relay:
-    image: n0computer/iroh-relay:v1.4.1
+    image: n0computer/iroh-relay:v1.7.0
     restart: unless-stopped
     user: "${RELAY_UID:?Set RELAY_UID in .env}:${RELAY_GID:?Set RELAY_GID in .env}"
     read_only: true
@@ -88,7 +88,7 @@ services:
       driver: local
 
   caddy:
-    image: caddy:2.11.7-alpine
+    image: caddy:2.11.9-alpine
     restart: unless-stopped
     depends_on:
       - relay

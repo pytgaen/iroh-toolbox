@@ -172,9 +172,30 @@ you> /receive --f⇥ in⇥    →  you> /receive --force inbox/
 When several entries match, a second Tab shows them in columns. `/receive`
 completes directories only. A running transfer prints its progress every 10
 seconds, and `/status` shows it at once. Ctrl+D leaves like `/quit`; Ctrl+C
-leaves and exits with status 130. Leading spaces are not sent, and a blank line
-sends nothing. When any of the three streams is redirected, lines are read and
-printed as plain text, for scripts.
+leaves and exits with status 130. On a single line, leading spaces are not sent
+and a blank line sends nothing. When any of the three streams is redirected,
+lines are read and printed as plain text, for scripts: each line read is one
+message, but a received multi-line message is printed over several lines, the
+continuation lines starting with spaces and `│`.
+
+To send a multi-line message in an interactive terminal, press `Shift+Enter`
+(in terminals supporting the Kitty keyboard protocol), `Alt+Enter` or `Ctrl+J`
+for a new line, and `Enter` to send the whole message at once. On Linux and
+macOS, pasting multi-line text (bracketed paste) keeps every line and its
+indentation in the editor until you press `Enter`; trailing empty line breaks
+from line-wise copies are dropped. Multi-line messages keep leading spaces and
+tabs (expanded to 4-column stops on display) and never run slash commands, so
+pasted paths or `//` comments are sent verbatim. A `/command` pasted alone runs
+as if typed, even when the copy ends with a line break. Received multi-line
+messages show each continuation line after `│`, aligned under the sender's `>`:
+
+```text
+14:05 you> fn main() {
+         │     println!("salut");
+         │ }
+14:05 laptop> bien reçu :
+            │     - indentation conservée
+```
 
 ### Keep what you type across chats
 
@@ -378,8 +399,9 @@ not claim successful publication. A file message from the peer that does not
 fit the current offer is reported and ignored; only an undecodable frame ends
 the session.
 
-Messages are limited to 4,096 bytes of UTF-8. A longer or invalid line is
-discarded with an error, and the chat continues.
+Messages are limited to 128 KiB of UTF-8. A longer or invalid input is discarded
+with an error, and the chat continues. A peer still on 0.3.0 accepts 4,096 bytes
+and ends the chat on a longer message: update both machines to send more.
 
 When names of the offer already exist in the destination, `/receive` lists
 them before downloading and waits for `/confirm` or `/reject`. The chat

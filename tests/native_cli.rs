@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/completions.rs"]
+mod completions;
 #[path = "support/ports_replacement.rs"]
 mod ports_replacement;
 #[path = "support/public_relay.rs"]

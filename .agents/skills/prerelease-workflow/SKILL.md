@@ -35,7 +35,7 @@ and the release validator rejects candidate tags.
    mise run docs:check
    ```
 
-3. Use the reference relay pinned by CI, `iroh-relay 1.4.1` with server support
+3. Use the reference relay pinned by CI, `iroh-relay 1.7.0` with server support
    (`mise run test:relay:install`), and set `IROH_TEST_RELAY_BINARY` to its path
    (`iroh-relay.exe` on Windows). Keep a relay provisioned for CI outside Cargo's
    cached `target/` directory.

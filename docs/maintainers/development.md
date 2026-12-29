@@ -19,7 +19,7 @@ use the target `notes/changelog-X.Y.Z.md` draft and preview it with
 `python scripts/release-notes.py vX.Y.Z --draft`; the public changelog is reserved
 for released versions. See the [release preparation guide](contributing.md#release-preparation).
 Linux, macOS and Windows test jobs also build the pinned official
-`iroh-relay 1.4.1` and run the private-relay scenario as a required separate step.
+`iroh-relay 1.7.0` and run the private-relay scenario as a required separate step.
 
 ```sh
 mise run test
@@ -160,6 +160,14 @@ CI runs these checks on Linux. File replacement confirmation covers acceptance,
 refusal, expiry and Ctrl+C without changing existing files before confirmation;
 the chat line editor test covers bursts of keys, messages above a partial line,
 Tab completion, Ctrl+C and terminal restoration.
+
+Shell completion has its own scripts in `src/completions/` (Fish uses the one of
+`clap_complete`). The ordinary suite checks the candidates printed for each
+shell; `test:pty` also presses Tab in the Bash found on PATH and checks the
+arguments that the command receives. This check is not part of CI. Zsh, Fish and
+PowerShell have no automated terminal check: try Tab in them after changing a
+script or updating `clap_complete`, whose completion engine is unstable and
+therefore pinned to an exact version.
 
 Public relays are the runtime default. Ordinary local tests use `--direct-only`
 or a local private relay, and the archive smoke check uses the local relay. This

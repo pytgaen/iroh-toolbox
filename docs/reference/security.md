@@ -364,7 +364,7 @@ is refused), so typing leaves no reallocated copy, and the buffer is
 the code password and the pairing keys derived from the shared secret are
 `zeroize`d when dropped too. This is best effort: the `iroh` secret key type that
 holds the machine key while it is in use, and
-the `spake2` 0.4 state (password and ephemeral scalar) cannot be wiped, and
+the `spake2` 0.5 state (password and ephemeral scalar) cannot be wiped, and
 copies made by the allocator or the terminal driver are out of reach. The
 [`spake2` review](https://github.com/pytgaen/iroh-toolbox/blob/main/notes/spake2-review.md)
 lists the last as a known limit. A swap file or hibernation image may still
@@ -439,9 +439,15 @@ accepts file connections, from the participant's endpoint only.
 downloading data. Offer names are for display only. A chat peer cannot approve
 the receiver's replacement prompt.
 
-Every line the tool writes to the terminal escapes control characters and
-newlines coming from remote text, in chat and elsewhere, so a peer cannot forge
-output or move the cursor. Remote text never executes slash commands.
+Every line the tool writes to the terminal escapes control and bidirectional
+characters coming from remote text, in chat and elsewhere, so a peer cannot
+move the cursor or reorder the displayed text. Outside chat message bodies,
+newlines are escaped too; multi-line chat messages expand tabs to spaces and
+prefix every continuation line with `│` aligned under the sender's `>`, so a
+line break cannot start a forged status line (`·`, `!`, `✓`) or another
+speaker's prompt. The terminal itself wraps a line wider than its window without
+that prefix: the wrapped part of a long message can still imitate such a line.
+Remote text never executes slash commands.
 
 By default chat writes nothing to disk: the interactive input history and
 unacknowledged messages stay in memory until the session ends. `--history` (or

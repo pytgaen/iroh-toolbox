@@ -276,8 +276,8 @@ pub(crate) fn conversation(run: impl Fn(&[&str]) -> Peer, root: &Path) {
     b.until_error_line("Peer withdrew");
     say(&mut b, "/reject");
     b.until_error_line("! No incoming file offer");
-    say(&mut b, &"x".repeat(5000));
-    b.until_error_line("exceeds 4096 bytes");
+    say(&mut b, &"x".repeat(128 * 1024 + 100));
+    b.until_error_line("exceeds 128 KiB");
     say(&mut b, "still here");
     assert_eq!(a.line(false), "peer> still here");
     // A lost connection is re-established by the joining side, whichever

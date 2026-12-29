@@ -90,6 +90,53 @@ changed download from the same release; it is not a signature.
 Run the same command again to update: the script reports the version it
 replaces. To uninstall, delete the executable, and on Windows remove its
 directory from your user PATH (**Edit environment variables for your account**).
+Also remove the [shell completion](#shell-completion) line from your profile, if
+you added one.
+
+## Shell completion
+
+The Tab key can complete commands, options, paths and the names of your paired
+machines: `peer:NAME` where a command connects to one, and the names taken by
+`--allow`, `peers rename` and `peers rm`. Add one line to your shell's profile,
+then open a new terminal:
+
+```bash
+# Bash: ~/.bashrc
+source <(iroh-toolbox completions bash)
+# Bash 3.2, the version included in macOS: ~/.bash_profile
+eval "$(iroh-toolbox completions bash)"
+```
+
+```zsh
+# Zsh: ~/.zshrc, after compinit
+source <(iroh-toolbox completions zsh)
+```
+
+```fish
+# Fish: ~/.config/fish/config.fish
+iroh-toolbox completions fish | source
+```
+
+```powershell
+# PowerShell: the file named by $PROFILE
+iroh-toolbox completions powershell | Out-String | Invoke-Expression
+```
+
+If Zsh reports `command not found: compdef`, add the line
+`autoload -Uz compinit && compinit` before this one.
+
+```text
+$ iroh-toolbox tunnel tcp connect peer:<Tab>
+laptop  nas
+```
+
+The script runs `iroh-toolbox` on each Tab, so the candidates follow the
+installed version and the machines you pair or remove. Load it from the profile
+as above instead of saving a copy, which an update could make obsolete.
+
+Completion reads local files only and never uses the network. It therefore does
+not offer the slots of another machine, and it never completes the words of a
+code.
 
 ## Release archives
 

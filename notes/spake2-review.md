@@ -41,9 +41,25 @@ mitigations.
 | 5 | Point decompression accepts non-canonical encodings (curve25519-dalek behavior). Both sides hash the exact bytes exchanged, so it causes no key mismatch or attack. | Informational | None needed. |
 | 6 | Constants follow python-spake2 / magic-wormhole rather than RFC 9382's published parameters; their seed-based generation was not regenerated here. | Informational | Torsion-freeness checked; interoperability with RFC 9382 is not a goal. |
 
+## Update to 0.5.0-pre.0
+
+Date: 2026-12-29. iroh-toolbox pins this prerelease exactly: no stable version uses
+curve25519-dalek 5, which fixes RUSTSEC-2026-0620 (AVX-512 backend, nightly
+builds only).
+
+- The source differs from 0.4.0 only by its dependencies (curve25519-dalek 5,
+  `rand_core` 0.10, `sha2` 0.11, `hkdf` 0.13), the system generator (`SysRng`
+  instead of `OsRng`, behind the `getrandom` feature, no longer a default) and
+  style. The constants, hashing, message format and key derivation are the same.
+- 400 exchanges between 0.4.0 and 0.5.0-pre.0, in both directions, give equal
+  keys: machines on either version pair with each other.
+- A reflected message is still rejected. Findings 1 to 6 still apply: the
+  identity and points with a torsion component are still accepted by `finish()`,
+  so the check before it stays.
+
 ## Follow-up
 
-- Track `spake2` 0.5 (curve25519-dalek 5) and re-run these checks when upgrading.
+- Move to the stable `spake2` 0.5 when it is released and compare its source again.
 - Keep the torsion and identity rejection under a unit test.
 - Frozen test vectors (code to rendezvous ID, HKDF keys, commitment, confirmation numbers, signed `pair` statement, both slot statements) live next to the code in `src/pairing/{code,handshake,record}.rs` and `src/slot.rs`; deterministic robustness tests for every frame parser and `validate_name` use the seeded generator in `src/fuzz.rs`. A change to a vector is a wire-format change.
 - Seek an independent review of the full pairing protocol before 1.0.
