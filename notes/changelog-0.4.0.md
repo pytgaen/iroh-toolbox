@@ -4,6 +4,16 @@ The Tab key now completes commands and the names of your paired machines.
 
 ### Features
 
+- **chat:** interactive chats now compose and paste multi-line messages as one
+  message, keeping indentation (spaces and tabs, shown at 4-column stops) and
+  never running slash commands on messages of several lines; a `/command` pasted
+  alone with its line break still runs. `Shift+Enter` (on terminals supporting
+  the Kitty keyboard protocol), `Alt+Enter` and `Ctrl+J` insert a new line;
+  bracketed paste keeps pasted blocks in the editor on Linux and macOS;
+  continuation lines render after `│` aligned under `>`, in redirected output
+  too. The text message limit increases from 4 KiB to 128 KiB (1 MiB frame
+  limit). A peer still on 0.3.0 ends the chat on a message over 4 KiB: update
+  both machines to send longer ones.
 - **completions:** `iroh-toolbox completions bash|zsh|fish|powershell` prints a
   script to load from the shell's profile. Tab then completes commands, options,
   their fixed values and paths, with folders only where a folder is expected.

@@ -439,9 +439,15 @@ accepts file connections, from the participant's endpoint only.
 downloading data. Offer names are for display only. A chat peer cannot approve
 the receiver's replacement prompt.
 
-Every line the tool writes to the terminal escapes control characters and
-newlines coming from remote text, in chat and elsewhere, so a peer cannot forge
-output or move the cursor. Remote text never executes slash commands.
+Every line the tool writes to the terminal escapes control and bidirectional
+characters coming from remote text, in chat and elsewhere, so a peer cannot
+move the cursor or reorder the displayed text. Outside chat message bodies,
+newlines are escaped too; multi-line chat messages expand tabs to spaces and
+prefix every continuation line with `│` aligned under the sender's `>`, so a
+line break cannot start a forged status line (`·`, `!`, `✓`) or another
+speaker's prompt. The terminal itself wraps a line wider than its window without
+that prefix: the wrapped part of a long message can still imitate such a line.
+Remote text never executes slash commands.
 
 By default chat writes nothing to disk: the interactive input history and
 unacknowledged messages stay in memory until the session ends. `--history` (or

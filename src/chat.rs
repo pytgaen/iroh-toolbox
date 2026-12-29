@@ -19,9 +19,9 @@ use iroh::{
 };
 use iroh_blobs::{BlobFormat, ticket::BlobTicket};
 use reedline::{
-    ColumnarMenu, Completer, CompletionResult, Emacs, FileBackedHistory, KeyCode, KeyModifiers,
-    MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent,
-    ReedlineMenu, Signal, Span, Suggestion, default_emacs_keybindings,
+    Color, ColumnarMenu, Completer, CompletionResult, EditCommand, Emacs, FileBackedHistory,
+    KeyCode, KeyModifiers, MenuBuilder, Prompt, PromptEditMode, PromptHistorySearch, Reedline,
+    ReedlineEvent, ReedlineMenu, Signal, Span, Suggestion, default_emacs_keybindings,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -46,8 +46,8 @@ use crate::{
 mod offer_form;
 
 const ALPN: &[u8] = b"iroh-toolbox/chat/1";
-const FRAME_LIMIT: usize = 64 * 1024;
-const TEXT_LIMIT: usize = 4096;
+const FRAME_LIMIT: usize = 1024 * 1024;
+const TEXT_LIMIT: usize = 128 * 1024;
 /// How long a lost connection may be re-established before the chat ends.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 /// How long a failed write waits for the reader to explain it: a peer that
@@ -856,8 +856,9 @@ async fn conversation(
                 InputEvent::Interrupted => { chat.leave().await; return Err(Interrupted.into()); }
                 InputEvent::Invalid(error) => alert!("{error}"),
                 InputEvent::Line(line) => {
+                    let line = sole_command(&line).unwrap_or(&line);
                     if line == "/quit" { chat.leave().await; break; }
-                    if let Err(error) = chat.command(&line).await { alert!("{}", settings.redact(format!("{error:#}"))); }
+                    if let Err(error) = chat.command(line).await { alert!("{}", settings.redact(format!("{error:#}"))); }
                     chat.close_form();
                 }
             },
@@ -1318,7 +1319,14 @@ impl Conversation<'_> {
     }
 
     async fn command(&mut self, line: &str) -> Result<()> {
-        ensure!(line.len() <= TEXT_LIMIT, "input is limited to 4096 bytes");
+        if line.contains('\n') {
+            let Some(text) = prepare_multiline(line) else {
+                return Ok(());
+            };
+            ensure!(text.len() <= TEXT_LIMIT, "{}", text_too_long());
+            return self.say(text).await;
+        }
+        ensure!(line.len() <= TEXT_LIMIT, "{}", text_too_long());
         // Leading spaces keep a line out of the history file; they are part
         // of neither the message nor the command, and a blank line sends nothing.
         let line = line.trim_start();
@@ -1424,6 +1432,9 @@ impl Conversation<'_> {
             }
             "/help" => {
                 note!("Type a message or {COMMANDS}");
+                note!(
+                    "Use Shift+Enter, Alt+Enter or Ctrl+J for a new line; pasted multi-line text is sent as one message."
+                );
                 note!(
                     "Paths may contain spaces; enclosing quotes are optional. /receive requires an explicit destination directory."
                 );
@@ -2117,6 +2128,12 @@ impl Input {
             KeyCode::BackTab,
             ReedlineEvent::MenuPrevious,
         );
+        // Ctrl+J works in every terminal as a newline key, alongside Shift+Enter and Alt+Enter.
+        keybindings.add_binding(
+            KeyModifiers::CONTROL,
+            KeyCode::Char('j'),
+            ReedlineEvent::Edit(vec![EditCommand::InsertNewline]),
+        );
         // Without a file, the history stays in memory: typed lines never reach the disk.
         let in_memory =
             || FileBackedHistory::new(HISTORY_LINES).map_err(|error| anyhow::anyhow!("{error}"));
@@ -2153,6 +2170,9 @@ impl Input {
             .with_edit_mode(Box::new(Emacs::new(keybindings)))
             .with_external_printer(output.clone())
             .with_ansi_colors(color)
+            // Crossterm's Win32 console reader has no ANSI paste parser; see reedline docs.
+            .use_bracketed_paste(cfg!(not(target_os = "windows")))
+            .use_kitty_keyboard_enhancement(true)
             .with_break_signal(wake)
             .with_poll_interval(EDITOR_POLL);
         let (tx, events) = mpsc::channel(1);
@@ -2175,12 +2195,11 @@ impl Input {
                         alert!("cannot save chat history: {error}");
                     }
                     let (event, last) = match signal {
-                        Ok(Signal::Success(line)) if line.len() > TEXT_LIMIT => (
-                            Ok(InputEvent::Invalid(anyhow::anyhow!(
-                                "input exceeds 4096 bytes; nothing was sent"
-                            ))),
-                            false,
-                        ),
+                        Ok(Signal::Success(line))
+                            if line.trim_end_matches('\n').len() > TEXT_LIMIT =>
+                        {
+                            (Ok(InputEvent::Invalid(text_too_long())), false)
+                        }
                         Ok(Signal::Success(line)) => (Ok(InputEvent::Line(line)), false),
                         Ok(Signal::CtrlC(_)) => (Ok(InputEvent::Interrupted), true),
                         Ok(Signal::CtrlD) => (Ok(InputEvent::Eof), true),
@@ -2317,7 +2336,15 @@ impl Prompt for ChatPrompt {
     }
 
     fn render_prompt_multiline_indicator(&self) -> std::borrow::Cow<'_, str> {
-        "... ".into()
+        if self.timestamps {
+            "         │ ".into()
+        } else {
+            "   │ ".into()
+        }
+    }
+
+    fn get_prompt_multiline_color(&self) -> Color {
+        self.get_indicator_color()
     }
 
     fn render_prompt_history_search_indicator(
@@ -2351,6 +2378,9 @@ const COMPLETED_COMMANDS: [(&str, bool); 9] = [
 ];
 
 fn complete(line: &str, pos: usize) -> Vec<Suggestion> {
+    if line.contains('\n') {
+        return Vec::new();
+    }
     let head = &line[..pos];
     let words = |start: usize, choices: &[(&str, bool)], word: &str| {
         choices
@@ -2473,6 +2503,31 @@ fn encode_path(path: &str, closed: bool) -> String {
     encoded
 }
 
+fn text_too_long() -> anyhow::Error {
+    anyhow::anyhow!("input exceeds {} KiB; nothing was sent", TEXT_LIMIT / 1024)
+}
+
+/// The slash command that is the only non-blank line of an input with line
+/// breaks, as a line-wise copy pastes it: it runs as if typed instead of
+/// reaching the peer. Text starting with `//` stays a message.
+fn sole_command(input: &str) -> Option<&str> {
+    if !input.contains('\n') {
+        return None;
+    }
+    let mut lines = input.lines().filter(|line| !line.trim().is_empty());
+    let line = lines.next()?.trim_start();
+    (lines.next().is_none() && line.starts_with('/') && !line.starts_with("//")).then_some(line)
+}
+
+/// Prepares a multi-line message: normalizes `\r\n`, drops trailing line
+/// breaks from line-wise pastes, and keeps indentation intact. Returns `None`
+/// when only whitespace remains.
+fn prepare_multiline(line: &str) -> Option<String> {
+    let normalized = line.replace("\r\n", "\n");
+    let text = normalized.trim_end_matches('\n');
+    (!text.trim().is_empty()).then(|| text.to_owned())
+}
+
 /// A partial input line, preserved across select cancellation.
 #[derive(Default)]
 struct InputLine {
@@ -2506,9 +2561,7 @@ async fn read_input(
             continue;
         }
         if std::mem::take(&mut line.discarding) {
-            return Ok(Some(Err(anyhow::anyhow!(
-                "input exceeds 4096 bytes; nothing was sent"
-            ))));
+            return Ok(Some(Err(text_too_long())));
         }
         if line.bytes.is_empty() {
             return Ok(None);
@@ -2666,7 +2719,7 @@ mod tests {
         bytes.extend_from_slice(b"\n\xff\nnext\n");
         let mut input = BufReader::with_capacity(16, bytes.as_slice());
         let mut line = InputLine::default();
-        for expected in ["exceeds 4096 bytes", "must be UTF-8"] {
+        for expected in ["exceeds 128 KiB", "must be UTF-8"] {
             let error = read_input(&mut input, &mut line)
                 .await
                 .unwrap()
@@ -2782,10 +2835,93 @@ mod tests {
             values("/receive --force --no"),
             [(17, "--no-replace".into())]
         );
-        // Options never follow the destination; text and // are not commands.
-        for line in ["/receive out --f", "hello /s", "//se", "/status x"] {
+        // Options never follow the destination; text, // and multi-line messages are not commands.
+        for line in [
+            "/receive out --f",
+            "hello /s",
+            "//se",
+            "/status x",
+            "/send foo\nbar",
+            "/se\n",
+        ] {
             assert!(values(line).is_empty(), "{line}");
         }
+    }
+
+    #[test]
+    fn multiline_messages_keep_indentation_and_drop_trailing_breaks() {
+        assert_eq!(
+            prepare_multiline("    fn main() {\n        hi();\n    }\n"),
+            Some("    fn main() {\n        hi();\n    }".to_owned())
+        );
+        // Single indented line pasted with a trailing newline keeps its indentation.
+        assert_eq!(
+            prepare_multiline("    let x = 1;\n"),
+            Some("    let x = 1;".to_owned())
+        );
+        // Leading blank lines and internal blank lines are kept; CRLF normalizes to LF.
+        assert_eq!(
+            prepare_multiline("\r\n  first\r\n\r\n    second\r\n\r\n"),
+            Some("\n  first\n\n    second".to_owned())
+        );
+        // Leading slash in multi-line text stays literal (not a command).
+        assert_eq!(
+            prepare_multiline("// comment\n/etc/hosts\n"),
+            Some("// comment\n/etc/hosts".to_owned())
+        );
+        // Whitespace-only multi-line input sends nothing.
+        assert_eq!(prepare_multiline("   \n  \t \n"), None);
+    }
+
+    #[test]
+    fn a_command_pasted_with_its_line_break_runs_instead_of_being_sent() {
+        for (input, command) in [
+            ("/status\n", "/status"),
+            ("/quit\r\n", "/quit"),
+            ("\n  /send holiday photos\n \n", "/send holiday photos"),
+            // Not a command: reported as unknown, like the same line typed.
+            ("/etc/hosts\n", "/etc/hosts"),
+        ] {
+            assert_eq!(sole_command(input), Some(command), "{input:?}");
+        }
+        // Typed lines take the usual path; the others are messages.
+        for input in [
+            "/status",
+            "// comment\n",
+            "text\n",
+            "/status\n/quit\n",
+            "see:\n/status\n",
+            " \n",
+        ] {
+            assert_eq!(sole_command(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn multiline_prompt_aligns_continuation_bar_with_you_prompt() {
+        let plain = ChatPrompt { timestamps: false };
+        assert_eq!(
+            plain.render_prompt_indicator(PromptEditMode::Emacs),
+            "you> "
+        );
+        assert_eq!(plain.render_prompt_multiline_indicator(), "   │ ");
+        let stamped = ChatPrompt { timestamps: true };
+        assert_eq!(stamped.render_prompt_multiline_indicator(), "         │ ");
+    }
+
+    #[test]
+    fn max_size_text_fits_inside_frame_limit_even_when_fully_escaped() {
+        let worst_case = "\x00".repeat(TEXT_LIMIT);
+        let frame = serde_json::to_vec(&Frame {
+            version: 1,
+            message: Message::Text {
+                seq: 1,
+                text: worst_case,
+            },
+        })
+        .unwrap();
+        assert!(frame.len() <= FRAME_LIMIT, "{}", frame.len());
+        assert!(decode(&frame).is_ok());
     }
 
     #[test]

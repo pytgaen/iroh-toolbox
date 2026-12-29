@@ -1,5 +1,7 @@
 """Chat line editor on real Unix pseudo-terminals: bursts of keys, messages
-above a partial line, Tab completion, Ctrl+C and terminal restoration."""
+above a partial line, multi-line paste and shortcuts with preserved indentation,
+Tab completion, Ctrl+C and terminal restoration."""
+import fcntl
 import os
 from pathlib import Path
 import pty
@@ -17,8 +19,14 @@ class Client:
         self.master, self.slave = pty.openpty()
         env = {k: v for k, v in os.environ.items() if not k.startswith("IROH_")}
         env["TERM"] = "xterm"
+
+        def controlling():
+            os.setsid()
+            fcntl.ioctl(self.slave, termios.TIOCSCTTY, 0)
+
         self.process = subprocess.Popen(args, stdin=self.slave, stdout=self.slave,
-                                        stderr=self.slave, env=env, cwd=cwd)
+                                        stderr=self.slave, env=env, cwd=cwd,
+                                        preexec_fn=controlling)
         self.log = bytearray()
 
     def pump(self, seconds):
@@ -30,12 +38,14 @@ class Client:
                 except OSError:
                     return
                 self.log.extend(data)
-                # Answer cursor position queries as a terminal emulator does.
+                # Answer cursor position and Kitty/DA1 queries as a terminal emulator does.
                 for _ in range(data.count(b"\x1b[6n")):
                     os.write(self.master, b"\x1b[1;1R")
+                for _ in range(data.count(b"\x1b[?u\x1b[c")):
+                    os.write(self.master, b"\x1b[?0u\x1b[?1;2c")
 
     def text(self):
-        return re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]|\r", b"", self.log).decode(errors="replace")
+        return re.sub(rb"\x1b\[[0-9;?<=>]*[A-Za-z]|\x1b[78]|\r", b"", self.log).decode(errors="replace")
 
     def await_text(self, text):
         until = time.monotonic() + 15
@@ -86,11 +96,23 @@ def main():
             a.await_text("peer> salut A")
             a.type("lo B\r")
             b.await_text("peer> hello B")
+            # Bracketed paste keeps all lines and indentation as one message, including a leading //.
+            assert b"\x1b[?2004h" in a.log, "bracketed paste not enabled"
+            assert b"\x1b[>1u" in a.log, "kitty keyboard flags not pushed"
+            a.type("\x1b[200~    fn main() {\n        // comment\n\tprintln!(\"ok\");\n    }\n\x1b[201~\r")
+            b.await_text("peer>     fn main() {\n          │         // comment\n          │     println!(\"ok\");\n          │     }")
+            # A command pasted with its line break runs here and never reaches the peer.
+            a.type("\x1b[200~/status\n\x1b[201~\r")
+            a.await_text("Unacknowledged messages:")
+            # Shift+Enter (Kitty CSI u), Alt+Enter and Ctrl+J each insert a newline.
+            b.type("first\x1b[13;2u  second\x1b\r    third\n  fourth\r")
+            a.await_text("peer> first\n          │   second\n          │     third\n          │   fourth")
             # Tab completes the command, then a directory name containing a space.
             a.type("/se\t")
             a.type("hol\t")
             a.type("\r")
             b.await_text("Peer offers holiday photos — 13 B, 1 file.")
+            assert "peer> /status" not in b.text(), "a pasted command was sent as a message"
             b.type("/receive --f\t")
             b.type("in\t")
             b.type("\r")
@@ -102,10 +124,13 @@ def main():
             a.finish(130)
             b.await_text("Peer left the chat.")
             b.finish(0)
+            for client in clients:
+                assert b"\x1b[?2004l" in client.log, "bracketed paste not disabled on exit"
+                assert b"\x1b[<1u" in client.log, "kitty keyboard flags not popped on exit"
         finally:
             for client in clients:
                 client.close()
-    print("Chat line editor: key bursts, Tab completion, Ctrl+C and terminal restoration passed on PTYs")
+    print("Chat line editor: key bursts, multi-line paste/keys, Tab completion, Ctrl+C and terminal restoration passed on PTYs")
 
 
 if __name__ == "__main__":
