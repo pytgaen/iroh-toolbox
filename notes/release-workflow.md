@@ -66,16 +66,13 @@ The highest applicable bump wins. Moving to 1.0 is a product decision.
    `test:pairing`, `test:slots`, `test:pty`), then build a development archive
    and run its extracted smoke checks, as listed in the prerelease skill.
 4. Review the diff and commit, signing when configured.
-5. Push the branch and open the PR. CI runs only on manual dispatch: once the
-   maintainer approves the run, dispatch it on the branch
-   (`gh workflow run ci.yml --ref <branch>`). GitHub never counts dispatched
-   runs toward a pull request's required checks, so every merge goes through
-   the maintainer's ruleset bypass. Before ticking it, the maintainer checks
-   that the latest run on the branch succeeded on the PR's head commit
-   (`gh run list -b <branch> -L 1`). Wait for that merge before preparing a
-   release.
+5. Push the branch and open the PR. CI starts by itself when the PR opens and
+   on each later push, which cancels the previous run. The maintainer merges
+   once every check of the PR is green, without the ruleset bypass. If a job was
+   cancelled because no runner was available, re-run only that job. Wait for
+   that merge before preparing a release.
 
-Only the maintainer merges pull requests and bypasses the ruleset; coding
+Only the maintainer merges pull requests or may bypass the ruleset; coding
 agents follow the maintainer-only rules of the
 [release skill](../.agents/skills/release-workflow/SKILL.md).
 
@@ -103,11 +100,10 @@ through its own PR, and the tag is created afterwards on the squash commit.
 6. Stage only `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` and the draft deletion.
    Check `git diff --cached --name-status` and `git diff --cached --check`.
 7. Commit with the subject `chore(release): X.Y.Z`, signing when configured.
-8. Push the branch and open the PR titled `chore(release): X.Y.Z`. Dispatch CI on
-   it after approval. The maintainer squash-merges it through the bypass only
-   after that run succeeded on the PR's head commit: a pushed `vX.Y.Z` tag can
-   no longer be moved or deleted, so a release PR is never merged without
-   green CI.
+8. Push the branch and open the PR titled `chore(release): X.Y.Z`, which starts
+   CI. The maintainer squash-merges it only once every check is green: a pushed
+   `vX.Y.Z` tag can no longer be moved or deleted, so a release PR is never
+   merged without green CI.
 9. Update `main` (`git switch main && git pull --ff-only`) and create a signed
    annotated tag on the squash commit:
    `git tag -s vX.Y.Z -m "iroh-toolbox X.Y.Z"`. Check it locally with
@@ -146,11 +142,10 @@ These settings carry the release guarantees; change them only deliberately.
   `Build x86_64-unknown-linux-musl`, `Build aarch64-apple-darwin` and
   `Build x86_64-pc-windows-msvc`. A
   repository admin can bypass it only from a pull request, by explicitly
-  ticking the bypass option when merging. Because CI runs only on manual
-  dispatch, and dispatched runs never satisfy a pull request's required checks,
-  every merge uses this bypass: it records the maintainer's confirmation that
-  CI succeeded on the head commit. Renaming one of these CI jobs requires
-  updating the ruleset.
+  ticking the bypass option when merging. CI runs on every pull request and
+  satisfies these checks, so an ordinary merge needs no bypass; a manually
+  dispatched run does not count toward them. Renaming one of these CI jobs
+  requires updating the ruleset.
 - **`release-tags-create` ruleset**: only a repository admin can create `v*`
   tags.
 - **`release-tags-immutable` ruleset**: nobody can move or delete a `v*` tag.

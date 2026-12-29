@@ -128,8 +128,8 @@ The detailed procedure is in the
    **without `--draft`**.
 5. Commit only `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` and the draft deletion,
    with the subject `chore(release): X.Y.Z`, and open a PR with that title.
-   The maintainer merges it, through the ruleset bypass, only after a
-   successful CI run on its head commit.
+   Opening the PR starts CI, and the maintainer merges it only after a
+   successful run on its head commit.
 6. On the updated `main`, create a signed annotated tag on the squash commit
    (`git tag -s vX.Y.Z -m "iroh-toolbox X.Y.Z"`), check it with
    `scripts/verify-release-tag.sh vX.Y.Z`, then push it alone with

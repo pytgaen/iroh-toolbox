@@ -1,7 +1,10 @@
 name: CI
 
-# Manual only while the repository is private: every run costs Actions minutes.
+# Every pull request runs this, so that the ruleset of main can require it.
+# A new push cancels the previous run of the same pull request.
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
   workflow_call:
 

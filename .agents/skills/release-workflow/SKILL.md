@@ -14,12 +14,13 @@ These steps belong to the maintainer. An agent prepares them, gives the exact
 commands and checks the result read-only afterwards.
 
 - **Merging**: never merge a pull request, never run `gh pr merge --admin` and
-  never bypass a ruleset. Dispatched CI never satisfies a pull request's
-  required checks, so every merge goes through the maintainer's bypass, which
-  stands for their check that CI succeeded on the head commit.
-- **CI runs**: each run (dispatch, re-run, any workflow) needs the maintainer's
-  explicit approval, with its expected duration stated. Approval covers one
-  run only. Reproduce failures locally instead of iterating on CI.
+  never bypass a ruleset. The maintainer merges once every check of the pull
+  request is green.
+- **CI runs**: opening a pull request and pushing to its branch start CI, so a
+  request to do either covers that run. Any other run (dispatch, re-run, any
+  workflow) needs the maintainer's explicit approval, with its expected
+  duration stated; approval covers one run only. Reproduce failures locally
+  instead of iterating on CI.
 - **Keys and signatures**: never sign with the maintainer's key except the
   commits and tags they asked for. Never generate keys or change the SSH agent,
   `~/.ssh` or the git signing configuration. Before any test that signs or
@@ -64,9 +65,9 @@ recent commit subjects and bodies, stable tags (`git tag --list 'v*'`, excluding
    sign when configured. Use a Conventional Commit subject and body that
    describe the final change.
 6. Write a PR title and body for one semantic intention, with one conventional
-   bullet per meaningful change. CI runs only on manual dispatch; ask the
-   maintainer before each run. Release preparation waits for a successful run
-   on the PR's head commit and the maintainer's squash merge.
+   bullet per meaningful change. Opening the PR starts CI. Release preparation
+   waits for a successful run on the PR's head commit and the maintainer's
+   squash merge.
 
 ## Stable release
 
@@ -85,8 +86,8 @@ Follow the stable-release sequence of the workflow note:
 - `python scripts/release-notes.py vX.Y.Z` must pass without `--draft`.
 - Stage only `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` and the draft deletion,
   and commit with the subject `chore(release): X.Y.Z`. Push the branch and open
-  the PR with the same title. The maintainer merges it through the bypass
-  only after a successful CI run on its head commit.
+  the PR with the same title, which starts CI. The maintainer merges it only
+  after a successful run on its head commit.
 - After the squash merge, the signed annotated tag goes on the squash commit
   of the updated `main` (`git tag -s vX.Y.Z -m "iroh-toolbox X.Y.Z"`) and must
   pass `scripts/verify-release-tag.sh vX.Y.Z`. Pushing it triggers the public
