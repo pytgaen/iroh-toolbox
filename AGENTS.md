@@ -3,8 +3,9 @@
 Use the `mise.toml` tasks for builds, tests and documentation. Check
 `git status --short --branch` before editing and keep unrelated changes intact.
 Commit, push, tag or publish only when asked. Never merge pull requests or
-bypass rulesets, never trigger CI without approval, and never use or alter
-signing keys without consent: see the maintainer-only actions of the
+bypass rulesets, never dispatch or re-run CI without approval (an opened pull
+request runs it by itself), and never use or alter signing keys without consent:
+see the maintainer-only actions of the
 [release skill](.agents/skills/release-workflow/SKILL.md).
 
 Present a plan and wait for the maintainer's approval before editing any file.
