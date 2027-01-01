@@ -33,6 +33,8 @@ and the release validator rejects candidate tags.
    ```sh
    mise run test
    mise run docs:check
+   mise run gui:lint
+   mise run gui:test
    ```
 
 3. Use the reference relay pinned by CI, `iroh-relay 1.7.0` with server support
@@ -45,6 +47,7 @@ and the release validator rejects candidate tags.
    mise run test:relay
    mise run test:pairing
    mise run test:slots
+   mise run test:app
    mise run test:pty   # Unix only
    ```
 
@@ -65,7 +68,22 @@ and the release validator rejects candidate tags.
    checksums, extracted provenance, a code transfer of a folder and an empty
    file, collision refusal and HTTP forwarding to a paired machine outside the
    checkout, through a local relay: set `IROH_TEST_RELAY_BINARY` first.
-6. Build changed documentation with `mise run docs:build` and preview the target
+6. Package the experimental desktop app like CI releases. On Linux, cross-build
+   against the published glibc baseline (the `glibc` value in
+   `.github/workflows/gui.yml`):
+
+   ```sh
+   mise exec -- cargo zigbuild --manifest-path gui/Cargo.toml --locked --release --target x86_64-unknown-linux-gnu.2.28
+   mise exec -- python scripts/package-release.py --gui --output dist/prerelease \
+     --target x86_64-unknown-linux-gnu --binary gui/target/x86_64-unknown-linux-gnu/release/iroh-toolbox-gui
+   ```
+
+   On other systems, or without Zig, use `mise run gui:dist`. Pass the archive to
+   `mise exec -- python scripts/smoke-archive.py --gui ARCHIVE_PATH`, which needs
+   no relay: it checks the checksum, the third-party notices, the glibc baseline
+   and the options, then draws the main screen without a display. It does not
+   open a real window; say so in the report.
+7. Build changed documentation with `mise run docs:build` and preview the target
    draft with `python scripts/release-notes.py vX.Y.Z --draft`.
 
 Stop dependent checks after a failure and finish the independent ones. In the

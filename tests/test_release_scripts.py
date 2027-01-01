@@ -4,12 +4,15 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -24,20 +27,36 @@ spec.loader.exec_module(smoke_archive)
 spec = importlib.util.spec_from_file_location("smoke_install", ROOT / "scripts/smoke-install.py")
 smoke_install = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke_install)
+spec = importlib.util.spec_from_file_location("collect_release", ROOT / "scripts/collect-release.py")
+collect_release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collect_release)
+spec = importlib.util.spec_from_file_location("check_locks", ROOT / "scripts/check-locks.py")
+check_locks = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check_locks)
 
 
 class PackagingTests(unittest.TestCase):
-    def package(self, *, binary_commit="abcdef0", dirty=False, label="v0.1.0"):
+    def package(self, *, binary_commit="abcdef0", dirty=False, label="v0.1.0",
+                gui=False, gui_version=None, status_line="  Status    experimental\n",
+                notices=package.RUNE_NOTICES):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "Cargo.toml").write_text('[package]\nversion = "0.1.0"\n')
+            if gui:
+                (root / "gui").mkdir()
+                (root / "gui/Cargo.toml").write_text(f'[package]\nversion = "{gui_version or "0.1.0"}"\n')
             (root / "LICENSE.txt").write_text("Apache-2.0")
             (root / "NOTICE").write_text("Notice")
-            guide = root / "docs/distribution/QUICKSTART.txt"
+            guide_name = "QUICKSTART-GUI.txt" if gui else "QUICKSTART.txt"
+            guide = root / "docs/distribution" / guide_name
             guide.parent.mkdir(parents=True)
-            guide.write_text("Offline guide")
+            guide.write_text("Offline guide (experimental, may be removed)")
             binary = root / "binary"
             binary.write_bytes(b"executable fixture")
+            program = "iroh-toolbox-gui" if gui else "iroh-toolbox"
+            for name in notices:
+                (root / "rune" / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / "rune" / name).write_text(f"notice from {name}")
 
             def output(args, **kwargs):
                 if args[0] == "rustc":
@@ -46,19 +65,28 @@ class PackagingTests(unittest.TestCase):
                     if args[1] == "status":
                         return b" M src/main.rs\n" if dirty else b""
                     return "abcdef0" if "--short=7" in args else "abcdef0" + "1" * 33
+                if args[0] == "cargo":
+                    manifest = root / "rune/crates/rune-text-fonts/Cargo.toml"
+                    return json.dumps({"packages": [
+                        {"name": "rune-text-fonts", "manifest_path": str(manifest), "source": "git+pinned"}]})
                 if args[-1] == "-V":
-                    return "iroh-toolbox v0.1.0\n"
-                return ("iroh-toolbox v0.1.0\n"
+                    return f"{program} v0.1.0\n"
+                extra = status_line if gui else ""
+                return (f"{program} v0.1.0\n"
+                        f"{extra}"
                         f"  Commit    {binary_commit}\n"
                         "  Platform  x86_64-unknown-linux-gnu\n")
 
             argv = ["package-release", "--binary", str(binary), "--label", label]
+            if gui:
+                argv.insert(1, "--gui")
             with patch.object(package, "ROOT", root), patch.object(sys, "argv", argv), \
                     patch.object(package.subprocess, "check_output", side_effect=output), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 package.main()
-            with tarfile.open(next((root / "dist").glob("*.tar.gz"))) as archive:
-                return json.load(archive.extractfile("BUILD.json"))
+            archive_path = next((root / "dist").glob("*.tar.gz"))
+            with tarfile.open(archive_path) as archive:
+                return archive_path.name, set(archive.getnames()), json.load(archive.extractfile("BUILD.json"))
 
     def test_rejects_binary_from_another_commit(self):
         with self.assertRaises(SystemExit) as error:
@@ -71,12 +99,36 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
 
     def test_dev_archive_records_dirty_checkout(self):
-        build = self.package(dirty=True, label="v0.1.0-dev")
+        _, _, build = self.package(dirty=True, label="v0.1.0-dev")
         self.assertTrue(build["dirty"])
         self.assertTrue(build["commit"].startswith("abcdef0"))
 
     def test_clean_stable_archive_records_commit(self):
-        self.assertFalse(self.package()["dirty"])
+        _, _, build = self.package()
+        self.assertFalse(build["dirty"])
+
+    def test_gui_archive_packages_quickstart_and_experimental_metadata(self):
+        name, members, build = self.package(gui=True)
+        self.assertEqual(name, "iroh-toolbox-gui-v0.1.0-x86_64-unknown-linux-gnu.tar.gz")
+        self.assertEqual(
+            members,
+            {"iroh-toolbox-gui", "LICENSE.txt", "NOTICE.txt", "QUICKSTART-GUI.txt", "THIRD-PARTY.txt",
+             "BUILD.json"},
+        )
+        self.assertEqual(build["package"], "iroh-toolbox-gui")
+        self.assertTrue(build["experimental"])
+
+    def test_gui_archive_needs_every_third_party_notice(self):
+        with self.assertRaises(FileNotFoundError):
+            self.package(gui=True, notices=package.RUNE_NOTICES[:-1])
+
+    def test_gui_packaging_rejects_version_drift_and_missing_experimental_status(self):
+        with self.assertRaises(SystemExit) as error:
+            self.package(gui=True, gui_version="0.2.0")
+        self.assertEqual(error.exception.code, 2)
+        with self.assertRaises(SystemExit) as error:
+            self.package(gui=True, status_line="")
+        self.assertEqual(error.exception.code, 2)
 
 
 class ReleaseNotesTests(unittest.TestCase):
@@ -118,6 +170,25 @@ class ReleaseNotesTests(unittest.TestCase):
     def test_stable_release_requires_matching_manifest(self):
         self.assertEqual(self.notes("2026-10-27", version="0.2.0").returncode, 2)
 
+    def test_stable_release_requires_matching_gui_manifest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "Cargo.toml").write_text('[package]\nversion = "0.2.0"\n')
+            (root / "gui").mkdir()
+            (root / "gui/Cargo.toml").write_text('[package]\nversion = "0.1.0"\n')
+            (root / "CHANGELOG.md").write_text("# Changelog\n\n## [0.2.0] — 2026-10-27\n\n- Feature.\n")
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/release-notes.py"), "v0.2.0"],
+                cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("gui/Cargo.toml", result.stderr)
+            # Once the tag is pushed, the experimental app cannot block the command line.
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/release-notes.py"), "v0.2.0", "--gui-optional"],
+                cwd=root, capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout), (0, "- Feature.\n"), result.stderr)
+            self.assertIn("::warning", result.stderr)
+
     def test_draft_is_required_for_preview(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -129,7 +200,156 @@ class ReleaseNotesTests(unittest.TestCase):
             self.assertIn("missing notes/changelog-0.1.0.md", result.stderr)
 
 
+class CollectReleaseTests(unittest.TestCase):
+    TAG = "v0.2.0"
+    CLI = ["iroh-toolbox-v0.2.0-" + target for target in collect_release.CLI_TARGETS]
+    GUI = ["iroh-toolbox-gui-v0.2.0-" + target for target in collect_release.GUI_TARGETS]
+
+    def collect(self, names, *, change=lambda dist: None, gui_result="success"):
+        """Runs the script on fake archives; returns published names, manifest names, output and notes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            dist, notes, summary = Path(temporary) / "dist", Path(temporary) / "notes.md", Path(temporary) / "summary.md"
+            dist.mkdir()
+            notes.write_text("- Feature.\n")
+            for name in names:
+                (dist / name).write_text(f"content of {name}")
+                (dist / f"{name}.sha256").write_text(f"{collect_release.sha256(dist / name)}  {name}\n")
+            change(dist)
+            argv = ["collect-release", self.TAG, "--dist", str(dist), "--notes", str(notes), "--gui-result", gui_result]
+            output = io.StringIO()
+            with patch.object(sys, "argv", argv), redirect_stdout(output), \
+                    patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+                collect_release.main()
+            manifest = (dist / f"iroh-toolbox-{self.TAG}-sha256sums.txt").read_text().splitlines()
+            for line in manifest:
+                checksum, name = line.split("  ")
+                self.assertEqual(checksum, collect_release.sha256(dist / name))
+            published = {path.name for pattern in ("*.tar.gz", "*.zip") for path in dist.glob(pattern)}
+            warned = "::warning" in output.getvalue()
+            self.assertEqual(warned, "[!WARNING]" in summary.read_text())
+            return published, {line.split("  ")[1] for line in manifest}, warned, notes.read_text()
+
+    def test_complete_release_publishes_everything_without_warning(self):
+        published, listed, warned, notes = self.collect(self.CLI + self.GUI)
+        self.assertEqual(published, {*self.CLI, *self.GUI})
+        self.assertEqual(listed, {*published, "install.sh", "install.ps1"})
+        self.assertFalse(warned)
+        self.assertEqual(notes, "- Feature.\n")
+
+    def test_missing_gui_archives_do_not_block_the_command_line(self):
+        published, listed, warned, notes = self.collect(self.CLI + self.GUI[:1], gui_result="failure")
+        self.assertEqual(published, {*self.CLI, self.GUI[0]})
+        self.assertEqual(listed, {*published, "install.sh", "install.ps1"})
+        self.assertTrue(warned)
+        self.assertNotIn(self.GUI[0], notes)
+        self.assertTrue(all(name in notes for name in self.GUI[1:]))
+
+    def test_invalid_gui_archive_is_never_published(self):
+        def truncate(dist):
+            (dist / self.GUI[0]).write_text("partial")
+            (dist / f"{self.GUI[1]}.sha256").unlink()
+            (dist / "iroh-toolbox-gui-v9.9.9-other.zip").write_text("unexpected")
+
+        published, listed, warned, notes = self.collect(self.CLI + self.GUI, change=truncate)
+        self.assertEqual(published, {*self.CLI, self.GUI[2]})
+        self.assertEqual(listed, {*published, "install.sh", "install.ps1"})
+        self.assertTrue(warned)
+        self.assertTrue(all(name in notes for name in self.GUI[:2]))
+
+    def test_failed_gui_checks_warn_even_with_valid_archives(self):
+        published, _, warned, _ = self.collect(self.CLI + self.GUI, gui_result="failure")
+        self.assertEqual(published, {*self.CLI, *self.GUI})
+        self.assertTrue(warned)
+
+    def test_command_line_archives_stay_required(self):
+        with self.assertRaisesRegex(SystemExit, "x86_64-unknown-linux-musl.tar.gz: missing"):
+            self.collect(self.CLI[1:] + self.GUI)
+        with self.assertRaisesRegex(SystemExit, "checksum mismatch"):
+            self.collect(self.CLI + self.GUI, change=lambda dist: (dist / self.CLI[0]).write_text("partial"))
+
+
+class LockFileTests(unittest.TestCase):
+    def test_reports_a_dependency_resolved_differently(self):
+        def lock(*packages):
+            return "".join(f'[[package]]\nname = "{name}"\nversion = "{version}"\n' for name, version in packages)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "gui").mkdir()
+            (root / "Cargo.lock").write_text(lock(("syn", "1.0.1"), ("syn", "2.0.1")))
+            (root / "gui/Cargo.lock").write_text(lock(("syn", "1.0.1"), ("syn", "2.0.1"), ("rune", "0.0.1")))
+            self.assertEqual(check_locks.differences(root), [])
+            (root / "gui/Cargo.lock").write_text(lock(("syn", "1.0.1"), ("syn", "2.0.2")))
+            self.assertEqual(len(check_locks.differences(root)), 1)
+            self.assertIn("2.0.2", check_locks.differences(root)[0])
+
+
 class ArchiveSmokeTests(unittest.TestCase):
+    @staticmethod
+    def elf(*versions):
+        """A minimal ELF64 whose verneed section requires the given (version, flags) of libc.so.6."""
+        names, offsets = b"\0libc.so.6\0", []
+        for version, _ in versions:
+            offsets.append(len(names))
+            names += version.encode() + b"\0"
+        need = struct.pack("<HHIII", 1, len(versions), 1, 16, 0)
+        for index, (_, flags) in enumerate(versions):
+            need += struct.pack("<IHHII", 0, flags, index + 2, offsets[index], 16 if index + 1 < len(versions) else 0)
+        header = bytearray(64)
+        header[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<Q", header, 0x28, 64 + len(names) + len(need))
+        struct.pack_into("<HH", header, 0x3A, 64, 2)
+        section = struct.Struct("<IIQQQQIIQQ")
+        return (bytes(header) + names + need
+                + section.pack(0, 3, 0, 0, 64, len(names), 0, 0, 1, 0)
+                + section.pack(0, 0x6FFFFFFE, 0, 0, 64 + len(names), len(need), 0, 1, 4, 0))
+
+    def test_glibc_requirement_ignores_weak_versions_and_guards_published_archives(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            binary = Path(temporary) / "app"
+            binary.write_bytes(self.elf(("GLIBC_2.2.5", 0), ("GLIBC_2.17", 0), ("GLIBC_2.39", 2), ("GCC_3.0", 0)))
+            self.assertEqual(smoke_archive.required_glibc(binary), "2.17")
+            self.assertEqual(smoke_archive.verify_glibc(binary, "v0.2.0"), "glibc 2.17")
+            binary.write_bytes(self.elf(("GLIBC_2.9", 0), ("GLIBC_2.43", 0)))
+            with self.assertRaisesRegex(ValueError, "requires glibc 2.43"):
+                smoke_archive.verify_glibc(binary, "v0.2.0")
+            with redirect_stdout(io.StringIO()) as output:
+                smoke_archive.verify_glibc(binary, "v0.2.0-dev")
+            self.assertIn("not for publication", output.getvalue())
+
+    def test_linux_gui_baseline_is_the_same_in_ci_and_guides(self):
+        minimum = smoke_archive.GUI_GLIBC_MINIMUM
+        workflow = (ROOT / ".github/workflows/gui.yml").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'^ +glibc: "([^"]+)"$', workflow, re.MULTILINE), [minimum])
+        for guide in ("docs/distribution/QUICKSTART-GUI.txt", "docs/guides/installation.md"):
+            self.assertIn(f"glibc {minimum}", (ROOT / guide).read_text(encoding="utf-8"), guide)
+
+    @staticmethod
+    def png(rows, *, filters=None):
+        def chunk(kind, body):
+            return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+        raw = b"".join(bytes([(filters or [0] * len(rows))[index]]) + bytes(row) for index, row in enumerate(rows))
+        header = struct.pack(">IIBBBBB", len(rows[0]) // 3, len(rows), 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+    def test_png_reader_undoes_filters_and_rejects_damage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "image.png"
+            path.write_bytes(self.png([[9, 9, 9] * 4] * 2))
+            self.assertEqual(smoke_archive.read_png(path), (4, 2, {bytes([9, 9, 9])}))
+            # Sub, Up, Average and Paeth encodings of the same flat rows.
+            path.write_bytes(self.png([[9, 9, 9, 0, 0, 0], [0] * 6, [5, 5, 5, 0, 0, 0], [0] * 6], filters=[1, 2, 3, 4]))
+            self.assertEqual(smoke_archive.read_png(path), (2, 4, {bytes([9, 9, 9])}))
+            damaged = bytearray(self.png([[1, 2, 3, 4, 5, 6]]))
+            damaged[-20] ^= 1
+            path.write_bytes(damaged)
+            with self.assertRaises(ValueError):
+                smoke_archive.read_png(path)
+            path.write_bytes(self.png([[1, 2, 3]])[:-12])
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                smoke_archive.read_png(path)
+
     """The archive smoke check pairs machines by writing their peer books."""
 
     ALPHABET = "ybndrfg8ejkmcpqxot1uwisza345h769"
@@ -161,6 +381,30 @@ class ArchiveSmokeTests(unittest.TestCase):
                 patch.dict(os.environ, {"IROH_TEST_RELAY_BINARY": ""}):
             with self.assertRaisesRegex(RuntimeError, "IROH_TEST_RELAY_BINARY"):
                 smoke_archive.start_relay(Path(temporary), {})
+
+    def test_pe_icon_validator_rejects_non_pe_and_missing_rsrc(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "fake.exe"
+            path.write_bytes(b"not a pe")
+            with self.assertRaisesRegex(ValueError, "MZ/PE"):
+                smoke_archive.verify_windows_pe_icon(path)
+
+            # Minimal PE32+ header with zeroed resource data directory.
+            pe = bytearray(0x200)
+            pe[0:2] = b"MZ"
+            pe[0x3C:0x40] = (0x80).to_bytes(4, "little")
+            pe[0x80:0x84] = b"PE\0\0"
+            pe[0x80 + 20 : 0x80 + 22] = (0xF0).to_bytes(2, "little")
+            pe[0x80 + 24 : 0x80 + 26] = (0x20B).to_bytes(2, "little")
+            pe[0x80 + 24 + 108 : 0x80 + 24 + 112] = (16).to_bytes(4, "little")
+            path.write_bytes(pe)
+            with self.assertRaisesRegex(ValueError, r"\.rsrc"):
+                smoke_archive.verify_windows_pe_icon(path)
+
+            # Truncated optional header must raise ValueError, not struct.error.
+            path.write_bytes(pe[: 0x80 + 30])
+            with self.assertRaisesRegex(ValueError, "optional header"):
+                smoke_archive.verify_windows_pe_icon(path)
 
 
 @unittest.skipIf(os.name == "nt", "install.sh targets Linux and macOS")

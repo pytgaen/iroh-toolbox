@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -43,12 +43,14 @@ use tokio::{
 };
 
 use crate::{
+    app::{Incoming, IncomingStatus, PeerRefusal, Step},
     config::Settings,
     files::{self, PeerReception, PreparedSend, ReceiveOptions, Refusal, Replacement},
     network,
     progress::{Progress, safe_text},
     slot::{self, Handshake, Protocol, Remote, Serve},
     target::{self, Destination, Target},
+    ui::{Stopped, Ui},
 };
 
 const VERSION: u32 = 1;
@@ -86,7 +88,7 @@ enum Message {
 /// side: no text chosen by the other machine is shown.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Reason {
+pub(crate) enum Reason {
     TooLarge,
     Exists,
     UnsafeNames,
@@ -102,7 +104,71 @@ enum Reason {
     Failed,
 }
 
+/// Typed refusal error carrying the same CLI text as [`Reason::explain`].
+#[derive(Debug)]
+pub(crate) struct PeerRefused {
+    pub peer: String,
+    pub reason: Reason,
+    message: String,
+}
+
+impl std::fmt::Display for PeerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PeerRefused {}
+
+/// Typed error when nothing answers at the peer's inbox slot.
+#[derive(Debug)]
+pub(crate) struct PeerNotReceiving {
+    pub peer: String,
+    message: String,
+}
+
+impl std::fmt::Display for PeerNotReceiving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PeerNotReceiving {}
+
+/// Typed error when the connection drops before the inbox confirms the result.
+#[derive(Debug)]
+pub(crate) struct OutcomeUnknown {
+    pub peer: String,
+    message: String,
+}
+
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OutcomeUnknown {}
+
 impl Reason {
+    pub(crate) fn to_app(self) -> PeerRefusal {
+        match self {
+            Self::TooLarge => PeerRefusal::TooLarge,
+            Self::Exists => PeerRefusal::Exists,
+            Self::UnsafeNames => PeerRefusal::UnsafeNames,
+            Self::HiddenNames => PeerRefusal::HiddenNames,
+            Self::Closing | Self::Full | Self::Reserved => PeerRefusal::Busy,
+            Self::Failed => PeerRefusal::Failed,
+        }
+    }
+
+    fn into_error(self, peer: &str, name: &str) -> anyhow::Error {
+        anyhow::Error::new(PeerRefused {
+            peer: peer.to_owned(),
+            reason: self,
+            message: self.explain(peer, name),
+        })
+    }
     fn of(refusal: Refusal) -> Self {
         match refusal {
             Refusal::TooLarge => Self::TooLarge,
@@ -190,6 +256,7 @@ struct Offer {
     hash: Hash,
     name: String,
     bytes: u64,
+    files: usize,
 }
 
 fn check_offer(message: Message) -> Result<Offer> {
@@ -208,6 +275,7 @@ fn check_offer(message: Message) -> Result<Offer> {
         !name.is_empty() && name.len() <= 4096 && files > 0,
         "invalid file offer"
     );
+    let files = usize::try_from(files).context("invalid file offer")?;
     let hash: [u8; 32] = hex::decode(&hash)
         .ok()
         .and_then(|bytes| bytes.try_into().ok())
@@ -216,6 +284,7 @@ fn check_offer(message: Message) -> Result<Offer> {
         hash: Hash::from_bytes(hash),
         name: safe_text(&name),
         bytes,
+        files,
     })
 }
 
@@ -246,24 +315,32 @@ struct Inbox {
     /// One transfer at a time.
     turn: Arc<Semaphore>,
     waiting: AtomicUsize,
-    /// Set once `--once` succeeded: nothing new starts.
+    next_id: AtomicU64,
+    /// Set once `--once` succeeded or the inbox is stopping: nothing new starts.
     closing: watch::Sender<bool>,
 }
 
 pub async fn inbox(settings: &Settings, options: InboxOptions<'_>) -> Result<()> {
+    settings.ui.check_stopped()?;
     files::check_destination(options.output)?;
+    settings.ui.step(Step::Registering);
     let (ep, server) = slot::bind_server(settings, vec![], Protocol::Inbox, options.serve).await?;
     let server = server.context("an inbox always runs on a slot")?;
-    slot::announce(settings, &ep, Some(&server), "send PATH", "")?;
-    let output = std::path::absolute(options.output)?;
-    if options.once {
-        note!(
-            "Receiving into {}: one transfer, then exit",
-            output.display()
-        );
-    } else {
-        note!("Receiving into {} until Ctrl-C", output.display());
+    if settings.ui.is_terminal() {
+        slot::announce(settings, &ep, Some(&server), "send PATH", "")?;
     }
+    let output = std::path::absolute(options.output)?;
+    if settings.ui.is_terminal() {
+        if options.once {
+            note!(
+                "Receiving into {}: one transfer, then exit",
+                output.display()
+            );
+        } else {
+            note!("Receiving into {} until Ctrl-C", output.display());
+        }
+    }
+    settings.ui.step(Step::WaitingForPeer);
     let (closing, mut closed) = watch::channel(false);
     let inbox = Arc::new(Inbox {
         settings: settings.clone(),
@@ -275,6 +352,7 @@ pub async fn inbox(settings: &Settings, options: InboxOptions<'_>) -> Result<()>
         once: options.once,
         turn: Arc::new(Semaphore::new(1)),
         waiting: AtomicUsize::new(0),
+        next_id: AtomicU64::new(1),
         closing,
     });
     let mut tasks = JoinSet::new();
@@ -298,19 +376,29 @@ pub async fn inbox(settings: &Settings, options: InboxOptions<'_>) -> Result<()>
                     if let Err(error) = inbox.welcome(&conn, handshake).await {
                         detail!("inbox: {error:#}");
                     }
-                    // Let the sender read the last message before closing.
-                    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                    // Let the sender read the last message before closing, unless stopping.
+                    tokio::select! {
+                        _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()) => {}
+                        () = inbox.settings.ui.stopped() => {}
+                    }
                 });
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             Ok(_) = closed.wait_for(|closing| *closing) => break Ok(()),
+            () = settings.ui.stopped() => {
+                inbox.closing.send_replace(true);
+                break Ok(());
+            }
         }
     };
+    let grace = if settings.ui.is_stopped() {
+        Duration::from_secs(3)
+    } else {
+        THANKS_DEADLINE + Duration::from_secs(2)
+    };
     // Waiting senders are told that the inbox closes; the last result is delivered.
-    let _ = tokio::time::timeout(THANKS_DEADLINE + Duration::from_secs(2), async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await;
+    let _ = tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+    tasks.abort_all();
     ep.close().await;
     result
 }
@@ -325,23 +413,70 @@ impl Inbox {
         } = handshake;
         let peer = peer.context("an inbox admits proven machines only")?;
         let who = peer.name.as_str();
-        let offer = tokio::time::timeout(self.settings.timeout, read(&mut recv))
-            .await
-            .context("the sender sent no offer in time")??;
+        let offer = tokio::select! {
+            result = tokio::time::timeout(self.settings.timeout, read(&mut recv)) => {
+                result.context("the sender sent no offer in time")??
+            }
+            () = self.settings.ui.stopped() => return Err(Stopped.into()),
+        };
         let offer = check_offer(offer)?;
         let name = offer.name.as_str();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let emit_status = |status: IncomingStatus| {
+            self.settings.ui.incoming(Incoming {
+                id,
+                peer: who.to_owned(),
+                name: name.to_owned(),
+                bytes: offer.bytes,
+                status,
+            });
+        };
         let refuse = |reason: Reason| Message::Refused { reason };
         if offer.bytes > self.max_bytes {
             note!("refused {name} from {who}: larger than --max-bytes");
+            emit_status(IncomingStatus::Refused(PeerRefusal::TooLarge));
             return write(&mut send, &refuse(Reason::TooLarge)).await;
         }
-        let _turn = match self.wait_turn(conn, &mut send, who, name).await? {
+        let _turn = match self
+            .wait_turn(conn, &mut send, who, name, &emit_status)
+            .await?
+        {
             Some(turn) => turn,
-            None => return write(&mut send, &refuse(Reason::Closing)).await,
+            None => {
+                emit_status(IncomingStatus::Refused(PeerRefusal::Busy));
+                return write(&mut send, &refuse(Reason::Closing)).await;
+            }
         };
-        write(&mut send, &Message::Receiving {}).await?;
+        if let Err(error) = write(&mut send, &Message::Receiving {}).await {
+            emit_status(IncomingStatus::Interrupted);
+            return Err(error);
+        }
         note!("receiving {name} from {who}");
-        let mut progress = Progress::new("receive", !self.no_progress);
+        emit_status(IncomingStatus::Receiving {
+            done: 0,
+            total: offer.bytes,
+        });
+        let child_ui = match self.settings.ui.app() {
+            Some(app) => {
+                let parent = Arc::clone(app);
+                let peer_name = who.to_owned();
+                let item_name = name.to_owned();
+                let total_bytes = offer.bytes;
+                Ui::App(app.for_incoming(move |done, total| {
+                    parent.incoming(Incoming {
+                        id,
+                        peer: peer_name.clone(),
+                        name: item_name.clone(),
+                        bytes: total_bytes,
+                        status: IncomingStatus::Receiving { done, total },
+                    });
+                }))
+            }
+            None => Ui::Terminal,
+        };
+        let mut child_settings = self.settings.clone();
+        child_settings.ui = child_ui.clone();
+        let mut progress = Progress::with_ui("receive", !self.no_progress, child_ui);
         let options = ReceiveOptions {
             max_bytes: self.max_bytes,
             transfer_timeout: self.transfer_timeout,
@@ -359,17 +494,28 @@ impl Inbox {
             identical_ends: true,
         };
         let received = files::receive_offer(
-            &self.settings,
+            &child_settings,
             reception,
             &self.output,
             &options,
             &mut progress,
+            None,
         )
         .await;
         progress.finish();
         let error = match received {
-            Ok(()) => {
+            Ok(received) => {
                 note!("received {name} from {who}");
+                let path = match received.tops.as_slice() {
+                    [top] => self.output.join(top),
+                    _ => self.output.clone(),
+                };
+                emit_status(IncomingStatus::Received {
+                    folder: self.output.clone(),
+                    path,
+                    files: received.files,
+                    bytes: received.bytes,
+                });
                 // A success counts even if the sender never hears about it.
                 if self.once {
                     self.closing.send_replace(true);
@@ -386,20 +532,38 @@ impl Inbox {
                     "{who} sent {name} again: identical files are already in {}; nothing changed",
                     self.output.display()
                 );
+                let path = match error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<files::IdenticalFiles>())
+                    .map(|identical| identical.0.as_slice())
+                {
+                    Some([top]) => self.output.join(top),
+                    _ => self.output.clone(),
+                };
+                emit_status(IncomingStatus::Identical {
+                    folder: self.output.clone(),
+                    path,
+                });
                 write(&mut send, &Message::Identical {}).await
             }
             Some(refusal) => {
                 note!("refused {name} from {who}: {error:#}");
-                write(&mut send, &refuse(Reason::of(refusal))).await
+                let reason = Reason::of(refusal);
+                emit_status(IncomingStatus::Refused(reason.to_app()));
+                write(&mut send, &refuse(reason)).await
             }
-            None if files::is_lost(&error) => {
+            None if files::is_lost(&error) || error.is::<Stopped>() => {
                 note!(
                     "transfer of {name} from {who} interrupted; verified data is kept until the same files are sent again"
                 );
+                emit_status(IncomingStatus::Interrupted);
                 Ok(())
             }
             None => {
                 note!("could not receive {name} from {who}: {error:#}");
+                emit_status(IncomingStatus::Failed(safe_text(
+                    &self.settings.redact(format!("{error:#}")),
+                )));
                 write(&mut send, &refuse(Reason::Failed)).await
             }
         }
@@ -413,6 +577,7 @@ impl Inbox {
         send: &mut SendStream,
         who: &str,
         name: &str,
+        emit_status: &impl Fn(IncomingStatus),
     ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
         if *self.closing.borrow() {
             return Ok(None);
@@ -422,6 +587,7 @@ impl Inbox {
         }
         if self.waiting.fetch_add(1, Ordering::SeqCst) >= WAITING_LIMIT {
             self.waiting.fetch_sub(1, Ordering::SeqCst);
+            emit_status(IncomingStatus::Refused(PeerRefusal::Busy));
             write(
                 send,
                 &Message::Refused {
@@ -433,12 +599,14 @@ impl Inbox {
         }
         write(send, &Message::Wait {}).await?;
         note!("{who} waits to send {name}");
+        emit_status(IncomingStatus::Waiting);
         let mut closing = self.closing.subscribe();
         let turn = tokio::select! {
             turn = self.turn.clone().acquire_owned() => Some(turn?),
             _ = closing.wait_for(|closing| *closing) => None,
             _ = conn.closed() => {
                 self.waiting.fetch_sub(1, Ordering::SeqCst);
+                emit_status(IncomingStatus::Interrupted);
                 bail!("{who} stopped waiting to send {name}");
             }
         };
@@ -469,7 +637,21 @@ fn not_receiving(remote: &Remote) -> anyhow::Error {
     } else {
         format!(" --slot {}", remote.slot)
     };
-    anyhow::anyhow!("{peer} is not receiving; run 'iroh-toolbox receive --inbox{slot}' on {peer}")
+    anyhow::Error::new(PeerNotReceiving {
+        peer: peer.clone(),
+        message: format!(
+            "{peer} is not receiving; run 'iroh-toolbox receive --inbox{slot}' on {peer}"
+        ),
+    })
+}
+
+/// Summary of a completed send to a paired machine's inbox.
+pub(crate) struct PeerSent {
+    pub peer: String,
+    pub name: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub identical: bool,
 }
 
 /// `send PATH peer:NAME`: pushes a file or folder to a paired machine's inbox.
@@ -481,6 +663,21 @@ pub async fn send_to(
     transfer_timeout: f64,
     no_progress: bool,
 ) -> Result<()> {
+    send_to_returning(settings, path, target, addrs, transfer_timeout, no_progress)
+        .await
+        .map(drop)
+}
+
+/// Like [`send_to`], returning a structured summary for callers that render their own UI.
+pub(crate) async fn send_to_returning(
+    settings: &Settings,
+    path: &Path,
+    target: &str,
+    addrs: &[String],
+    transfer_timeout: f64,
+    no_progress: bool,
+) -> Result<PeerSent> {
+    settings.ui.check_stopped()?;
     let destination = Destination {
         target: inbox_target(target)?,
         addrs: target::direct_addrs(addrs).await?,
@@ -490,39 +687,68 @@ pub async fn send_to(
             .target
             .remote("send", Protocol::Inbox, &destination.addrs, settings)?;
     let peer = remote.peer.clone();
-    let mut progress = Progress::new("send", !no_progress);
+    let mut progress = Progress::with_ui("send", !no_progress, settings.ui.clone());
+    progress.app_step(Step::Preparing);
     progress.phase("preparing files (scanning)", None);
     let prepared = PreparedSend::with_progress(path, &mut progress).await?;
     let name = safe_text(&prepared.name);
-    let ep = target::bind_client(settings, &destination.target).await?;
+    progress.app_step(Step::Registering);
+    let ep = match target::bind_client(settings, &destination.target).await {
+        Ok(ep) => ep,
+        Err(error) => {
+            let _ = prepared.store.shutdown().await;
+            return Err(error);
+        }
+    };
     let result = async {
+        progress.app_step(Step::Connecting);
         progress.phase(format!("connecting to {peer}'s inbox"), None);
-        let (conn, handshake) = progress
-            .wait(slot::connect_stream(
+        let (conn, handshake) = tokio::select! {
+            result = progress.wait(slot::connect_stream(
                 &ep,
                 &remote,
                 Protocol::Inbox,
                 settings,
-            ))
-            .await
-            .map_err(|error| {
-                if error.is::<slot::Unavailable>() {
-                    not_receiving(&remote)
-                } else {
-                    error
-                }
-            })?;
+            )) => {
+                result.map_err(|error| {
+                    if error.is::<slot::Unavailable>() {
+                        not_receiving(&remote)
+                    } else {
+                        error
+                    }
+                })?
+            }
+            () = settings.ui.stopped() => return Err(Stopped.into()),
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(transfer_timeout);
-        tokio::time::timeout_at(
+        let identical = tokio::time::timeout_at(
             deadline,
-            deliver(&conn, handshake, &prepared, &peer, &name, &mut progress),
+            deliver(
+                &conn,
+                handshake,
+                &prepared,
+                &peer,
+                &name,
+                settings,
+                &mut progress,
+            ),
         )
         .await
         .with_context(|| {
-            format!(
-                "file transfer to {peer} timed out; increase --transfer-timeout for large transfers"
+            files::TransferTimedOut(
+                format!(
+                    "file transfer to {peer} timed out; increase --transfer-timeout for large transfers"
+                )
+                .into(),
             )
-        })?
+        })??;
+        Ok(PeerSent {
+            peer: peer.clone(),
+            name: name.clone(),
+            files: prepared.files,
+            bytes: prepared.bytes,
+            identical,
+        })
     }
     .await;
     ep.close().await;
@@ -531,15 +757,17 @@ pub async fn send_to(
 }
 
 /// Offers the files on an authenticated inbox connection and serves them until
-/// the inbox says what became of them.
+/// the inbox says what became of them. Returns `true` if the inbox already held
+/// identical files.
 async fn deliver(
     conn: &Connection,
     handshake: Handshake,
     prepared: &PreparedSend,
     peer: &str,
     name: &str,
+    settings: &Settings,
     progress: &mut Progress,
-) -> Result<()> {
+) -> Result<bool> {
     let Handshake {
         mut send, mut recv, ..
     } = handshake;
@@ -555,21 +783,34 @@ async fn deliver(
     )
     .await?;
     let unknown = || {
-        anyhow::anyhow!(
-            "the connection to {peer} was lost before it confirmed the result; the outcome is unknown: check {peer}, then send again (verified data resumes, identical files are recognized)"
-        )
+        anyhow::Error::new(OutcomeUnknown {
+            peer: peer.to_owned(),
+            message: format!(
+                "the connection to {peer} was lost before it confirmed the result; the outcome is unknown: check {peer}, then send again (verified data resumes, identical files are recognized)"
+            ),
+        })
     };
     loop {
         progress.phase(format!("waiting for {peer}'s inbox"), None);
-        match read(&mut recv).await.map_err(|_| unknown())? {
+        let message = tokio::select! {
+            result = read(&mut recv) => result.map_err(|_| unknown())?,
+            () = settings.ui.stopped() => {
+                conn.close(0u32.into(), b"sender stopped");
+                return Err(Stopped.into());
+            }
+        };
+        match message {
             Message::Wait {} => {
+                progress.app_step(Step::WaitingForTurn);
                 note!("{peer}'s inbox is receiving another transfer; waiting for its turn")
             }
             Message::Receiving {} => break,
-            Message::Refused { reason } => bail!(reason.explain(peer, name)),
+            Message::Refused { reason } => return Err(reason.into_error(peer, name)),
             Message::Identical {} => {
-                note!("{peer} already holds identical files; nothing was sent again");
-                return Ok(());
+                if settings.ui.is_terminal() {
+                    note!("{peer} already holds identical files; nothing was sent again");
+                }
+                return Ok(true);
             }
             _ => bail!("unexpected message from {peer}'s inbox"),
         }
@@ -578,17 +819,25 @@ async fn deliver(
         1 => format!("sending {name} to {peer}"),
         files => format!("sending {name} ({files} files) to {peer}"),
     };
+    progress.app_step(Step::Transferring);
     progress.step(sending, Some(prepared.bytes));
     let mut served = 0;
     // Blobs are served on this connection until the inbox tells the result.
     let outcome = {
         let serving = files::serve_counting(&prepared.store, conn.clone(), progress, &mut served);
         tokio::select! {
-            message = read(&mut recv) => message,
-            _ = serving => Err(unknown()),
+            message = read(&mut recv) => Ok(message.map_err(|_| unknown())),
+            result = serving => match result {
+                Err(error) if error.is::<Stopped>() => Err(error),
+                _ => Ok(Err(unknown())),
+            },
+            () = settings.ui.stopped() => {
+                conn.close(0u32.into(), b"sender stopped");
+                Err(Stopped.into())
+            }
         }
-    };
-    match outcome.map_err(|_| unknown())? {
+    }?;
+    match outcome? {
         Message::Received {} => {
             progress.finish();
             // Acknowledge, then close: the inbox needs nothing more.
@@ -596,13 +845,17 @@ async fn deliver(
             let _ = send.finish();
             let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
             conn.close(0u32.into(), b"received");
-            note!("{peer} received {name}: BLAKE3 verified and published");
-            Ok(())
+            if settings.ui.is_terminal() {
+                note!("{peer} received {name}: BLAKE3 verified and published");
+            }
+            Ok(false)
         }
-        Message::Refused { reason } => bail!(reason.explain(peer, name)),
+        Message::Refused { reason } => Err(reason.into_error(peer, name)),
         Message::Identical {} => {
-            note!("{peer} already holds identical files; nothing was sent again");
-            Ok(())
+            if settings.ui.is_terminal() {
+                note!("{peer} already holds identical files; nothing was sent again");
+            }
+            Ok(true)
         }
         _ => bail!("unexpected message from {peer}'s inbox"),
     }
@@ -623,6 +876,12 @@ pub struct OfferOptions<'a> {
     pub no_progress: bool,
 }
 
+#[derive(Clone)]
+enum OfferVerdict {
+    Delivered { peer: String, identical: bool },
+    Declined { peer: String, reason: Reason },
+}
+
 /// What the receptions of one offer share.
 struct Offering {
     prepared: PreparedSend,
@@ -630,6 +889,7 @@ struct Offering {
     share: bool,
     no_progress: bool,
     transfer_timeout: Duration,
+    ui: Ui,
     /// Without `--share`: the receiver the offer is pinned to, and when its
     /// reception must end.
     pinned: std::sync::Mutex<Option<(iroh::PublicKey, String)>>,
@@ -637,7 +897,26 @@ struct Offering {
     /// Receptions served at once with `--share`.
     serving: Arc<Semaphore>,
     /// Without `--share`: the outcome that ends the command.
-    done: watch::Sender<Option<std::result::Result<(), String>>>,
+    done: watch::Sender<Option<OfferVerdict>>,
+}
+
+/// Result of [`offer_app`].
+pub(crate) struct OfferedResult {
+    pub peer: Option<String>,
+    pub name: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub identical: bool,
+    pub share: bool,
+}
+
+/// Result of [`receive_from_returning`].
+pub(crate) struct ReceivedFromPeer {
+    pub peer: String,
+    pub tops: Vec<String>,
+    pub files: usize,
+    pub bytes: u64,
+    pub identical: bool,
 }
 
 pub async fn offer(settings: &Settings, options: OfferOptions<'_>) -> Result<()> {
@@ -671,10 +950,11 @@ pub async fn offer(settings: &Settings, options: OfferOptions<'_>) -> Result<()>
     let (done, mut finished) = watch::channel(None);
     let offering = Arc::new(Offering {
         prepared,
-        name,
+        name: name.clone(),
         share: options.share,
         no_progress: options.no_progress,
         transfer_timeout: Duration::from_secs_f64(options.transfer_timeout),
+        ui: settings.ui.clone(),
         pinned: std::sync::Mutex::new(None),
         deadline,
         serving: Arc::new(Semaphore::new(SHARE_LIMIT)),
@@ -714,13 +994,142 @@ pub async fn offer(settings: &Settings, options: OfferOptions<'_>) -> Result<()>
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
             Ok(_) = deadlines.changed() => {}
             Ok(outcome) = finished.wait_for(Option::is_some) => {
-                break outcome.clone().expect("checked").map_err(anyhow::Error::msg);
+                break match outcome.clone().expect("checked") {
+                    OfferVerdict::Delivered { .. } => Ok(()),
+                    OfferVerdict::Declined { peer, reason } => {
+                        Err(anyhow::anyhow!("{peer} did not receive {name}: {}", reason.declined()))
+                    }
+                };
             }
             () = expired => break Err(anyhow::anyhow!(
                 "file transfer timed out: the receiver did not confirm in time; increase --transfer-timeout for large transfers"
             )),
         }
     };
+    ep.close().await;
+    offering.prepared.store.shutdown().await?;
+    result
+}
+
+/// Offers a file or folder to paired machines (`send PATH --peers-only [--share]`)
+/// for the desktop app, with cooperative stop and structured completion.
+pub(crate) async fn offer_app(
+    settings: &Settings,
+    path: &Path,
+    share: bool,
+    transfer_timeout: f64,
+) -> Result<OfferedResult> {
+    settings.ui.check_stopped()?;
+    let server = slot::Server::open("", Protocol::Send, &[], false)?;
+    settings.ui.step(Step::Preparing);
+    let mut progress = Progress::with_ui("send", false, settings.ui.clone());
+    progress.phase("preparing files (scanning)", None);
+    let prepared = PreparedSend::with_progress(path, &mut progress).await?;
+    progress.finish();
+    if settings.ui.is_stopped() {
+        let _ = prepared.store.shutdown().await;
+        return Err(Stopped.into());
+    }
+    let name = safe_text(&prepared.name);
+    let files = prepared.files;
+    let bytes = prepared.bytes;
+    settings.ui.step(Step::Registering);
+    let ep = match server.bind(settings, None).await {
+        Ok(ep) => ep,
+        Err(err) => {
+            let _ = prepared.store.shutdown().await;
+            return Err(err);
+        }
+    };
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        let _ = prepared.store.shutdown().await;
+        return Err(Stopped.into());
+    }
+    settings.ui.step(Step::WaitingForPeer);
+    let (deadline, mut deadlines) = watch::channel(None);
+    let (done, mut finished) = watch::channel(None);
+    let offering = Arc::new(Offering {
+        prepared,
+        name: name.clone(),
+        share,
+        no_progress: true,
+        transfer_timeout: Duration::from_secs_f64(transfer_timeout),
+        ui: settings.ui.clone(),
+        pinned: std::sync::Mutex::new(None),
+        deadline,
+        serving: Arc::new(Semaphore::new(SHARE_LIMIT)),
+        done,
+    });
+    let mut tasks = JoinSet::new();
+    let pending = network::Pending::default();
+    let result = loop {
+        let deadline = *deadlines.borrow_and_update();
+        let expired = async move {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            incoming = ep.accept() => {
+                let Some(incoming) = incoming else { break Err(anyhow::anyhow!("endpoint closed")) };
+                let Some((incoming, mut handshaking)) = pending.screen(incoming) else {
+                    continue;
+                };
+                let (server, offering) = (server.clone(), offering.clone());
+                tasks.spawn(async move {
+                    let Some((conn, handshake)) =
+                        slot::accept_stream(&server, incoming, "send", &mut handshaking).await
+                    else {
+                        return;
+                    };
+                    drop(handshaking);
+                    crate::stats::track(&conn);
+                    if let Err(error) = offering.serve(&conn, handshake).await {
+                        detail!("send: {error:#}");
+                    }
+                    tokio::select! {
+                        _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()) => {}
+                        () = offering.ui.stopped() => {}
+                    }
+                });
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            Ok(_) = deadlines.changed() => {}
+            Ok(outcome) = finished.wait_for(Option::is_some) => {
+                break match outcome.clone().expect("checked") {
+                    OfferVerdict::Delivered { peer, identical } => Ok(OfferedResult {
+                        peer: Some(peer),
+                        name: name.clone(),
+                        files,
+                        bytes,
+                        identical,
+                        share,
+                    }),
+                    OfferVerdict::Declined { peer, reason } => Err(reason.into_error(&peer, &name)),
+                };
+            }
+            () = expired => break Err(anyhow::Error::new(files::TransferTimedOut::RECEPTION)),
+            () = settings.ui.stopped() => {
+                break Ok(OfferedResult {
+                    peer: None,
+                    name: name.clone(),
+                    files,
+                    bytes,
+                    identical: false,
+                    share,
+                });
+            }
+        }
+    };
+    let grace = if settings.ui.is_stopped() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
+    };
+    let _ = tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+    tasks.abort_all();
     ep.close().await;
     offering.prepared.store.shutdown().await?;
     result
@@ -792,9 +1201,17 @@ impl Offering {
             },
         )
         .await?;
-        note!("{who} receives {name}");
         // Concurrent receptions of a share would garble a progress line.
-        let mut progress = Progress::new("send", !self.no_progress && !self.share);
+        let mut progress = if self.ui.is_terminal() || self.share {
+            Progress::new("send", !self.no_progress && !self.share)
+        } else {
+            Progress::with_ui("send", false, self.ui.clone())
+        };
+        if self.ui.is_terminal() {
+            note!("{who} receives {name}");
+        } else if !self.share {
+            progress.app_step(Step::Transferring);
+        }
         progress.step(
             format!("sending {name} to {who}"),
             Some(self.prepared.bytes),
@@ -810,32 +1227,54 @@ impl Offering {
             tokio::select! {
                 message = read(&mut recv) => message.ok(),
                 _ = serving => None,
+                () = self.ui.stopped() => {
+                    conn.close(0u32.into(), b"sender stopped");
+                    return Err(Stopped.into());
+                }
             }
         };
         progress.finish();
         let outcome = match verdict {
             Some(Message::Received {}) => {
-                note!("{who} received {name}: BLAKE3 verified and published");
-                Ok(())
+                if self.ui.is_terminal() {
+                    note!("{who} received {name}: BLAKE3 verified and published");
+                }
+                OfferVerdict::Delivered {
+                    peer: who.to_owned(),
+                    identical: false,
+                }
             }
             Some(Message::Identical {}) => {
-                note!("{who} already holds identical files; nothing was sent again");
-                Ok(())
+                if self.ui.is_terminal() {
+                    note!("{who} already holds identical files; nothing was sent again");
+                }
+                OfferVerdict::Delivered {
+                    peer: who.to_owned(),
+                    identical: true,
+                }
             }
             Some(Message::Declined { reason }) => {
-                let reason = reason.declined();
-                note!("{who} did not receive {name}: {reason}");
-                Err(format!("{who} did not receive {name}: {reason}"))
+                if self.ui.is_terminal() {
+                    note!("{who} did not receive {name}: {}", reason.declined());
+                }
+                OfferVerdict::Declined {
+                    peer: who.to_owned(),
+                    reason,
+                }
             }
             _ => {
                 // The pinned receiver may come back to resume.
-                note!(
-                    "the connection to {who} was lost before it confirmed the result; the outcome is unknown"
-                );
+                if self.ui.is_terminal() {
+                    note!(
+                        "the connection to {who} was lost before it confirmed the result; the outcome is unknown"
+                    );
+                } else if !self.share {
+                    self.ui.step(Step::WaitingForPeer);
+                }
                 return Ok(());
             }
         };
-        if outcome.is_ok() {
+        if matches!(outcome, OfferVerdict::Delivered { .. }) {
             let _ = write(&mut send, &Message::Thanks {}).await;
             let _ = send.finish();
         }
@@ -853,6 +1292,24 @@ fn sender_target(value: &str) -> Result<Target> {
     match target::parse(value)? {
         target @ Target::Peer { .. } => Ok(target),
         _ => bail!(target::CODE_ONLY),
+    }
+}
+
+/// Tells the sender what became of its files and waits for its thanks. The
+/// result stands even if the sender never hears about it.
+async fn tell_result(
+    settings: &Settings,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    result: &Message,
+) {
+    if let Err(error) = write(send, result).await {
+        detail!("receive: the sender could not be told the result: {error:#}");
+        return;
+    }
+    tokio::select! {
+        _ = tokio::time::timeout(THANKS_DEADLINE, read(recv)) => {}
+        () = settings.ui.stopped() => {}
     }
 }
 
@@ -917,11 +1374,10 @@ pub async fn receive_from(
             identical_ends: true,
         };
         let received =
-            files::receive_offer(settings, reception, output, &options, &mut progress).await;
+            files::receive_offer(settings, reception, output, &options, &mut progress, None).await;
         let error = match received {
-            Ok(()) => {
-                write(&mut send, &Message::Received {}).await?;
-                let _ = tokio::time::timeout(THANKS_DEADLINE, read(&mut recv)).await;
+            Ok(_) => {
+                tell_result(settings, &mut send, &mut recv, &Message::Received {}).await;
                 conn.close(0u32.into(), b"received");
                 return Ok(());
             }
@@ -929,8 +1385,7 @@ pub async fn receive_from(
         };
         match error.downcast_ref::<Refusal>().copied() {
             Some(Refusal::Identical) => {
-                write(&mut send, &Message::Identical {}).await?;
-                let _ = tokio::time::timeout(THANKS_DEADLINE, read(&mut recv)).await;
+                tell_result(settings, &mut send, &mut recv, &Message::Identical {}).await;
                 conn.close(0u32.into(), b"identical");
                 note!(
                     "identical files are already in {}; nothing changed",
@@ -945,6 +1400,138 @@ pub async fn receive_from(
             None if files::is_lost(&error) => Err(error.context(format!(
                 "the connection to {peer} was lost; run the same command again while {peer} still offers {name}"
             ))),
+            None => {
+                let _ = write(&mut send, &decline(Reason::Failed)).await;
+                Err(error)
+            }
+        }
+    }
+    .await;
+    ep.close().await;
+    result
+}
+
+/// Fetches files offered by a paired machine (`receive peer:NAME`) for the desktop app,
+/// returning structured reception metadata and respecting cooperative stop. An
+/// interrupted reception describes its verified data in `kept`.
+pub(crate) async fn receive_from_returning(
+    settings: &Settings,
+    peer: &str,
+    output: &Path,
+    options: ReceiveOptions,
+    kept: &mut Option<(files::KeptPartial, u64)>,
+) -> Result<ReceivedFromPeer> {
+    settings.ui.check_stopped()?;
+    crate::identity::check_slot_name(peer)?;
+    files::check_destination(output)?;
+    let target = format!("peer:{peer}");
+    let destination = Destination {
+        target: sender_target(&target)?,
+        addrs: Vec::new(),
+    };
+    let remote =
+        destination
+            .target
+            .remote("receive", Protocol::Send, &destination.addrs, settings)?;
+    let peer = remote.peer.clone();
+    settings.ui.step(Step::Registering);
+    let ep = target::bind_client(settings, &destination.target).await?;
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        return Err(Stopped.into());
+    }
+    let result = async {
+        settings.ui.step(Step::Connecting);
+        let (conn, handshake) = tokio::select! {
+            res = slot::connect_stream(&ep, &remote, Protocol::Send, settings) => res?,
+            () = settings.ui.stopped() => return Err(Stopped.into()),
+        };
+        let Handshake {
+            mut send, mut recv, ..
+        } = handshake;
+        let offer = tokio::select! {
+            res = tokio::time::timeout(settings.timeout, read(&mut recv)) => {
+                res.with_context(|| format!("{peer} sent no offer in time"))??
+            }
+            () = settings.ui.stopped() => {
+                conn.close(0u32.into(), b"receiver stopped");
+                return Err(Stopped.into());
+            }
+        };
+        if let Message::Refused { reason } = offer {
+            let normalized = match reason {
+                Reason::Reserved | Reason::Full => reason,
+                _ => Reason::Failed,
+            };
+            return Err(anyhow::Error::new(PeerRefused {
+                peer: peer.clone(),
+                reason: normalized,
+                message: normalized.unserved(&peer),
+            }));
+        }
+        let offer = check_offer(offer)?;
+        let decline = |reason| Message::Declined { reason };
+        if offer.bytes > options.max_bytes {
+            let _ = write(&mut send, &decline(Reason::TooLarge)).await;
+            return Err(files::Refusal::TooLarge.into());
+        }
+        let mut progress = Progress::with_ui("receive", false, settings.ui.clone());
+        let reception = PeerReception {
+            conn: &conn,
+            machine: &remote.address.machine,
+            hash: offer.hash,
+            resume: "fetch again while the other machine is still sharing it",
+            identical_ends: true,
+        };
+        let received = files::receive_offer(
+            settings,
+            reception,
+            output,
+            &options,
+            &mut progress,
+            Some(kept),
+        )
+        .await;
+        let error = match received {
+            Ok(received) => {
+                tell_result(settings, &mut send, &mut recv, &Message::Received {}).await;
+                conn.close(0u32.into(), b"received");
+                return Ok(ReceivedFromPeer {
+                    peer,
+                    tops: received.tops,
+                    files: received.files,
+                    bytes: received.bytes,
+                    identical: false,
+                });
+            }
+            Err(error) => error,
+        };
+        if error.chain().any(|cause| cause.is::<Stopped>()) {
+            conn.close(0u32.into(), b"receiver stopped");
+            return Err(error);
+        }
+        match error.downcast_ref::<Refusal>().copied() {
+            Some(Refusal::Identical) => {
+                tell_result(settings, &mut send, &mut recv, &Message::Identical {}).await;
+                conn.close(0u32.into(), b"identical");
+                let tops = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<files::IdenticalFiles>())
+                    .map(|identical| identical.0.clone())
+                    .unwrap_or_default();
+                Ok(ReceivedFromPeer {
+                    peer,
+                    tops,
+                    files: offer.files,
+                    bytes: offer.bytes,
+                    identical: true,
+                })
+            }
+            Some(refusal) => {
+                let _ = write(&mut send, &decline(Reason::of(refusal))).await;
+                Err(error)
+            }
+            None if files::is_lost(&error) => Err(error),
             None => {
                 let _ = write(&mut send, &decline(Reason::Failed)).await;
                 Err(error)
@@ -972,6 +1559,50 @@ fn not_sending(remote: &Remote) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Files already published stay a success when the sender left meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sender_that_left_does_not_undo_a_reception() {
+        const ALPN: &[u8] = b"iroh-toolbox/test";
+        let endpoint = || async {
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .clear_address_lookup()
+                .relay_mode(iroh::RelayMode::Disabled)
+                .alpns(vec![ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap()
+        };
+        let settings = Settings {
+            relay: None,
+            token: None,
+            timeout: Duration::from_secs(5),
+            relay_only: false,
+            direct_only: true,
+            no_hints: true,
+            ui: Ui::Terminal,
+        };
+        let (sender, receiver) = (endpoint().await, endpoint().await);
+        let addr = sender.addr();
+        let (leave, left) = tokio::sync::oneshot::channel::<()>();
+        let gone = tokio::spawn(async move {
+            let conn = sender.accept().await.unwrap().await.unwrap();
+            left.await.unwrap();
+            conn.close(0u32.into(), b"gone");
+            sender.close().await;
+        });
+        let conn = receiver.connect(addr, ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        leave.send(()).unwrap();
+        conn.closed().await;
+        assert!(write(&mut send, &Message::Received {}).await.is_err());
+        let told = tell_result(&settings, &mut send, &mut recv, &Message::Received {});
+        tokio::time::timeout(Duration::from_secs(1), told)
+            .await
+            .expect("waited for a sender that left");
+        gone.await.unwrap();
+        receiver.close().await;
+    }
 
     #[test]
     fn messages_round_trip_and_reject_unknown_fields() {

@@ -96,9 +96,10 @@ See [machine pairing](reference/peers.md) and the
 - **Send a folder or start a chat**
 
     Meet with a one-use code, or send to a paired machine by name. Verify
-    received files with BLAKE3, or accept a file offer inside a private chat.
+    received files with BLAKE3, accept a file offer inside a private chat, or
+    try the experimental desktop window for everyday pairing and transfers.
 
-    [File transfers](guides/files.md) · [Chat & file offers](guides/chat.md)
+    [Desktop app (experimental)](guides/desktop-app.md) · [File transfers](guides/files.md) · [Chat & file offers](guides/chat.md)
 
 - **Carry a stream or service**
 

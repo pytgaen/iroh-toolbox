@@ -212,9 +212,18 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Set up shell completion.
+    Setup {
+        #[command(subcommand)]
+        command: SetupCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SetupCommand {
     /// Print the script that completes commands, options, paths and paired machines in a shell.
-    Completions {
-        /// Shell whose profile loads the script; for Bash: source <(iroh-toolbox completions bash).
+    Completion {
+        /// Shell whose profile loads the script (Bash example: source <(iroh-toolbox setup completion bash)).
         shell: completions::Shell,
     },
 }

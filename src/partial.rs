@@ -148,22 +148,20 @@ impl Partial {
         })
     }
 
-    /// Reserves the reception of `offer` (a collection hash) from the paired
+    /// Names the reception of `offer` (a collection hash) from the paired
     /// `machine` into `destination`: only the same offer from the same machine
     /// into the same destination resumes it, whatever local name the machine has.
-    pub fn open_peer(
-        parent: &Path,
-        machine: &iroh::PublicKey,
-        offer: &str,
-        destination: &Path,
-        resume: &'static str,
-    ) -> Result<Self> {
-        let target = format!(
+    pub fn peer_target(machine: &iroh::PublicKey, offer: &str, destination: &Path) -> String {
+        format!(
             "peer:{}:{offer}:{}",
             machine.to_z32(),
             destination.display()
-        );
-        let mut partial = Self::open(parent, &target)?;
+        )
+    }
+
+    /// Reserves the reception named by [`Partial::peer_target`].
+    pub fn open_peer(parent: &Path, target: &str, resume: &'static str) -> Result<Self> {
+        let mut partial = Self::open(parent, target)?;
         partial.resume = resume;
         let marker = partial.dir.join(PEER_SESSION);
         if marker.exists() {
@@ -236,6 +234,34 @@ impl Partial {
     /// Records the verified bytes held, for the message shown when kept.
     pub fn received(&self, bytes: u64) {
         self.received.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Returns verified bytes kept if this partial transfer has resumable data.
+    pub fn kept(&self) -> Option<u64> {
+        let session = self.dir.join(SESSION).exists() || self.dir.join(PEER_SESSION).exists();
+        if self.resumable.load(Ordering::Relaxed) && session {
+            Some(self.received.load(Ordering::Relaxed))
+        } else {
+            None
+        }
+    }
+
+    /// Removes an existing partial directory for `target` under `parent`, if present,
+    /// enforcing the same ownership, mode and lock checks as [`Partial::open`].
+    pub fn discard_existing(parent: &Path, target: &str) -> Result<()> {
+        let dir = parent.join(name(target));
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot inspect {}", dir.display()));
+            }
+        }
+        let mut partial = Self::open(parent, target)?;
+        partial.done.store(true, Ordering::Relaxed);
+        partial.lock.take();
+        fs::remove_dir_all(&partial.dir)
+            .with_context(|| format!("cannot remove partial transfer {}", partial.dir.display()))
     }
 
     /// Removes the directory: the reception succeeded or cannot be resumed.
@@ -318,7 +344,8 @@ mod tests {
         );
         let (here, there) = (root.path().join("here"), root.path().join("there"));
         let open = |machine, offer, destination: &Path| {
-            Partial::open_peer(root.path(), machine, offer, destination, "send it again")
+            let target = Partial::peer_target(machine, offer, destination);
+            Partial::open_peer(root.path(), &target, "send it again")
         };
         let partial = open(&a, "offer", &here).unwrap();
         let dir = partial.path().to_owned();

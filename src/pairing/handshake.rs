@@ -1,8 +1,6 @@
 //! The cryptographic core: SPAKE2 handshake, key derivation, key confirmation
 //! and the confirmation number. It knows no terminal, peer book or endpoint
 //! binding: the person is reached through the [`Confirm`] callback.
-use std::{future::Future, pin::Pin};
-
 use anyhow::{Context, Result, bail, ensure};
 use curve25519_dalek::{edwards::CompressedEdwardsY, traits::IsIdentity};
 use hkdf::Hkdf;
@@ -12,7 +10,13 @@ use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use zeroize::Zeroizing;
 
-use super::frame::{Body, Channel, Frame, Reason, WRONG_CODE};
+use super::{
+    Pending,
+    frame::{
+        Body, Channel, Frame, Mismatch, NumberCancelled, NumberRefused, NumberSkipped, PeerClosed,
+        Reason, WrongCode,
+    },
+};
 
 pub(super) const VERSION: u32 = 1;
 
@@ -138,25 +142,33 @@ pub(super) fn check_hello(
     expected: Purpose,
     local_verify: bool,
 ) -> Result<()> {
-    ensure!(
-        version == VERSION,
-        "the other machine uses an incompatible iroh-toolbox version; update both machines"
-    );
-    ensure!(
-        purpose == expected.as_str(),
-        "the other machine is not running {}; run matching commands with a new code",
-        expected.command()
-    );
+    if version != VERSION {
+        return Err(anyhow::Error::new(Mismatch(
+            "the other machine uses an incompatible iroh-toolbox version; update both machines"
+                .into(),
+        )));
+    }
+    if purpose != expected.as_str() {
+        return Err(anyhow::Error::new(Mismatch(
+            format!(
+                "the other machine is not running {}; run matching commands with a new code",
+                expected.command()
+            )
+            .into(),
+        )));
+    }
     // Pairing records a trusted machine: the confirmation number is never optional,
     // and `pair` has no --no-verify option to suggest.
-    ensure!(
-        expected != Purpose::Pair || verify,
-        "the other machine did not ask for the confirmation number, which pair always requires; create a new code"
-    );
-    ensure!(
-        verify == local_verify,
-        "use --no-verify on both machines, or on neither; create a new code"
-    );
+    if expected == Purpose::Pair && !verify {
+        return Err(anyhow::Error::new(NumberSkipped(
+            "the other machine did not ask for the confirmation number, which pair always requires; create a new code",
+        )));
+    }
+    if verify != local_verify {
+        return Err(anyhow::Error::new(NumberSkipped(
+            "use --no-verify on both machines, or on neither; create a new code",
+        )));
+    }
     Ok(())
 }
 
@@ -217,7 +229,7 @@ async fn host_handshake(
     };
     if !check_tag(&keys.joiner, &[&transcript], &mac) {
         channel.abort(Reason::Failed).await;
-        bail!(WRONG_CODE);
+        return Err(anyhow::Error::new(WrongCode));
     }
     Ok(Session {
         channel,
@@ -276,7 +288,7 @@ async fn join_handshake(
     };
     if !check_tag(&keys.host, &[&transcript], &mac) {
         channel.abort(Reason::Failed).await;
-        bail!(WRONG_CODE);
+        return Err(anyhow::Error::new(WrongCode));
     }
     channel
         .write(&Frame::Confirm {
@@ -291,18 +303,27 @@ async fn join_handshake(
 }
 
 /// The confirmation numbers of one session, seen from one machine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Numbers {
     /// Shown here and read to the other person.
-    pub(super) mine: String,
+    pub(super) mine: Zeroizing<String>,
     /// Shown on the other machine; the person here must type it.
-    pub(super) theirs: String,
+    pub(super) theirs: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Numbers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Numbers")
+            .field("mine", &"[REDACTED]")
+            .field("theirs", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Shows this machine's number, asks for the other machine's, and resolves to
-/// whether it was typed correctly.
-pub(super) type Confirm =
-    Box<dyn FnOnce(Numbers) -> Pin<Box<dyn Future<Output = Result<bool>> + Send>> + Send>;
+/// whether it was typed correctly. The second argument resolves when the
+/// connection ends, which makes the question pointless.
+pub(super) type Confirm = Box<dyn FnOnce(Numbers, Pending<()>) -> Pending<Result<bool>> + Send>;
 
 fn random_nonce() -> Result<[u8; 32]> {
     let mut nonce = [0u8; 32];
@@ -335,6 +356,20 @@ fn confirmation_numbers(
         format!("{:03} {:03}", value / 1000, value % 1000)
     };
     (number(&digest[..8]), number(&digest[8..16]))
+}
+
+/// The confirmation question ended without an answer. Only a person who
+/// cancels declines the numbers: a stopped machine just closes the connection,
+/// and one that closed it first is explained by its reason.
+async fn unanswered(session: &mut Session, error: anyhow::Error) -> anyhow::Error {
+    if error.is::<NumberCancelled>() {
+        session.channel.abort(Reason::Declined).await;
+    } else if error.is::<PeerClosed>()
+        && let Err(reason) = session.channel.check_open()
+    {
+        return reason;
+    }
+    error
 }
 
 /// Short authentication string with a commitment, so that an attacker who knows
@@ -392,20 +427,26 @@ async fn confirm_number(session: &mut Session, role: Role, confirm: Confirm) -> 
     );
     let numbers = match role {
         Role::Host => Numbers {
-            mine: host,
-            theirs: joiner,
+            mine: Zeroizing::new(host),
+            theirs: Zeroizing::new(joiner),
         },
         Role::Joiner => Numbers {
-            mine: joiner,
-            theirs: host,
+            mine: Zeroizing::new(joiner),
+            theirs: Zeroizing::new(host),
         },
     };
-    let mut answer = confirm(numbers);
+    let mut answer = confirm(numbers, Box::pin(session.channel.ended()));
     match role {
         Role::Host => {
-            if !answer.await? {
+            let accepted = match answer.await {
+                Ok(accepted) => accepted,
+                Err(error) => return Err(unanswered(session, error).await),
+            };
+            if !accepted {
                 session.channel.abort(Reason::Declined).await;
-                bail!("confirmation numbers not confirmed; create a new code");
+                return Err(anyhow::Error::new(NumberRefused(
+                    "confirmation numbers not confirmed; create a new code",
+                )));
             }
             session.channel.write(&Frame::Ready {}).await?;
             ensure!(
@@ -418,7 +459,10 @@ async fn confirm_number(session: &mut Session, role: Role, confirm: Confirm) -> 
             let mut host_ready = false;
             let accepted = loop {
                 tokio::select! {
-                    accepted = &mut answer => break accepted?,
+                    accepted = &mut answer => match accepted {
+                        Ok(accepted) => break accepted,
+                        Err(error) => return Err(unanswered(session, error).await),
+                    },
                     frame = session.channel.read(), if !host_ready => {
                         ensure!(matches!(frame?, Frame::Ready {}), "invalid pairing message");
                         host_ready = true;
@@ -427,7 +471,9 @@ async fn confirm_number(session: &mut Session, role: Role, confirm: Confirm) -> 
             };
             if !accepted {
                 session.channel.abort(Reason::Declined).await;
-                bail!("confirmation numbers not confirmed; create a new code");
+                return Err(anyhow::Error::new(NumberRefused(
+                    "confirmation numbers not confirmed; create a new code",
+                )));
             }
             if !host_ready {
                 ensure!(

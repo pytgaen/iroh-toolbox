@@ -8,3 +8,7 @@ This product includes the EFF Large Wordlist for Passphrases
 https://www.eff.org/dice, licensed under the Creative Commons Attribution 3.0
 United States license, https://creativecommons.org/licenses/by/3.0/us/.
 The list is used unmodified; four hyphenated entries are skipped at runtime.
+
+The experimental desktop app (iroh-toolbox-gui) also includes the Rune UI
+toolkit (MIT license) and the Inter fonts (SIL Open Font License 1.1). Its
+archives carry their copyright notices and licenses in THIRD-PARTY.txt.

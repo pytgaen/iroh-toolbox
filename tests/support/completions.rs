@@ -96,8 +96,10 @@ fn commands_options_values_and_paths_are_offered() {
         values(&["bench", "connect", "peer:nas", "--direction", ""]),
         ["upload", "download", "both"]
     );
+    assert_eq!(values(&["set"]), ["setup"]);
+    assert_eq!(values(&["setup", "c"]), ["completion"]);
     assert_eq!(
-        values(&["completions", ""])[..4],
+        values(&["setup", "completion", ""])[..4],
         ["bash", "zsh", "fish", "powershell"]
     );
 
@@ -152,7 +154,7 @@ fn completion_survives_a_missing_or_invalid_peer_book_and_creates_nothing() {
     assert_eq!(std::fs::read_dir(&invalid).unwrap().count(), 1);
     // Printing a script needs neither an identity nor a valid configuration.
     let output = Command::new(env!("CARGO_BIN_EXE_iroh-toolbox"))
-        .args(["--config", "missing.toml", "completions", "bash"])
+        .args(["--config", "missing.toml", "setup", "completion", "bash"])
         .env("IROH_TOOLBOX_HOME", &missing)
         .output()
         .unwrap();

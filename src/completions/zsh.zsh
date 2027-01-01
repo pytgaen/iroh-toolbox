@@ -1,5 +1,5 @@
 # iroh-toolbox completion for Zsh. Load it from ~/.zshrc, after compinit:
-#   source <(iroh-toolbox completions zsh)
+#   source <(iroh-toolbox setup completion zsh)
 _iroh_toolbox_complete() {
     local candidate
     local -a candidates directories others

@@ -11,6 +11,7 @@ from pathlib import Path
 binary, home = sys.argv[1:]
 # Typed keys, then the arguments the command must receive.
 CASES = [
+    ("set\tc\tb\t", ["setup", "completion", "bash"]),
     ("ping connect peer:n\t", ["ping", "connect", "peer:nas"]),
     # The common start, then the rest.
     ("chat connect p\tn\t", ["chat", "connect", "peer:nas"]),
@@ -57,7 +58,7 @@ with tempfile.TemporaryDirectory() as directory:
     try:
         # The function shows the arguments Bash passes. eval also suits Bash 3.2.
         setup = (
-            f"PS1='$ '; eval \"$('{binary}' completions bash)\"; "
+            f"PS1='$ '; eval \"$('{binary}' setup completion bash)\"; "
             "iroh-toolbox() { printf '<%s>' \"$@\"; echo END; }; echo REA''DY\n"
         )
         os.write(fd, setup.encode())

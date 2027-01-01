@@ -2,7 +2,7 @@
 //! machine that uses its one-use code, or a paired machine that passes the
 //! chat slot's handshake (`--peers-only` opens only the latter).
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io::IsTerminal,
     path::PathBuf,
     sync::{
@@ -47,7 +47,7 @@ mod offer_form;
 
 const ALPN: &[u8] = b"iroh-toolbox/chat/1";
 const FRAME_LIMIT: usize = 1024 * 1024;
-const TEXT_LIMIT: usize = 128 * 1024;
+pub(crate) const TEXT_LIMIT: usize = 128 * 1024;
 /// How long a lost connection may be re-established before the chat ends.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 /// How long a failed write waits for the reader to explain it: a peer that
@@ -71,6 +71,73 @@ impl std::fmt::Display for Interrupted {
 }
 
 impl std::error::Error for Interrupted {}
+
+/// Typed error when a paired machine's chat slot is already occupied by another participant.
+#[derive(Debug)]
+pub(crate) struct ChatBusy {
+    pub peer: String,
+    message: String,
+}
+
+impl std::fmt::Display for ChatBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ChatBusy {}
+
+/// Typed error when a live chat connection cannot be re-established within [`RECONNECT_WINDOW`].
+#[derive(Debug)]
+pub(crate) struct ChatLost(String);
+
+impl std::fmt::Display for ChatLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChatLost {}
+
+/// Maps core file/offer errors to plain-English messages without CLI flags for the desktop app.
+fn app_offer_error(settings: &Settings, error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<files::Refusal>() {
+        return match refusal {
+            files::Refusal::HiddenNames => {
+                "This offer contains names starting with a dot, which the desktop app does not accept."
+                    .to_owned()
+            }
+            files::Refusal::UnsafeNames => {
+                "This offer contains a file name that is not safe to save.".to_owned()
+            }
+            files::Refusal::TooLarge => {
+                "This offer is larger than the 10 GiB the app accepts.".to_owned()
+            }
+            files::Refusal::Exists => {
+                "The folder already has an item with that name. Nothing was replaced.".to_owned()
+            }
+            files::Refusal::Identical => {
+                "The folder already has identical files.".to_owned()
+            }
+        };
+    }
+    if error
+        .chain()
+        .any(|cause| cause.is::<files::DestinationError>())
+    {
+        return "The chosen folder cannot be written.".to_owned();
+    }
+    if crate::app::marked::<files::TransferTimedOut>(error) {
+        return "The file transfer timed out.".to_owned();
+    }
+    if crate::app::marked::<files::SenderStopped>(error) {
+        return "The other person stopped sending the file.".to_owned();
+    }
+    if crate::app::marked::<files::Lost>(error) || crate::app::marked::<files::Unreachable>(error) {
+        return "The connection was lost during the file transfer.".to_owned();
+    }
+    safe_text(&settings.redact(format!("{error:#}")))
+}
 
 static HANDLES_INTERRUPT: AtomicBool = AtomicBool::new(false);
 
@@ -651,6 +718,651 @@ async fn join_by_code(settings: &Settings, code: String, options: ChatOptions) -
     result
 }
 
+fn app_chat_options() -> ChatOptions {
+    ChatOptions {
+        pairing_timeout: Some(crate::app::PAIRING_TIMEOUT_SECS),
+        // Desktop app always enforces the 6-digit confirmation number.
+        no_verify: false,
+        max_bytes: crate::DEFAULT_MAX_BYTES,
+        transfer_timeout: crate::app::TRANSFER_TIMEOUT_SECS,
+        no_progress: true,
+        timestamps: Some(Timestamps::Never),
+        history: false,
+        no_history: true,
+        auto_cmd: false,
+        stats: crate::cli::StatsOptions::default(),
+    }
+}
+
+/// Opens a live chat session for the desktop app (by code + paired machines, or
+/// paired machines only when `peers_only` is true).
+pub(crate) async fn serve_app(
+    settings: &Settings,
+    peers_only: bool,
+    commands: mpsc::UnboundedReceiver<crate::app::ChatCommand>,
+) -> Result<crate::app::Outcome> {
+    settings.ui.check_stopped()?;
+    let options = app_chat_options();
+    let pairing = pairing::Options {
+        pairing_timeout: options.pairing_timeout,
+        no_verify: false,
+    };
+    if !peers_only {
+        pairing.validate(settings)?;
+    }
+    let peer_path = peers_only || !PeerBook::load()?.is_empty();
+    let server = if peer_path {
+        Some(slot::Server::open("", Protocol::Chat, &[], false)?)
+    } else {
+        None
+    };
+    settings.ui.step(crate::app::Step::Registering);
+    let slot_ep = match &server {
+        Some(server) => Some(server.bind(settings, None).await?),
+        None => None,
+    };
+    if settings.ui.is_stopped() {
+        if let Some(ep) = slot_ep {
+            ep.close().await;
+        }
+        return Err(crate::ui::Stopped.into());
+    }
+    let mut code_ep = None;
+    let mut rendezvous = None;
+    if !peers_only {
+        let alpns = vec![ALPN.to_vec(), iroh_blobs::ALPN.to_vec()];
+        match network::bind(settings, alpns).await {
+            Ok(ep) => code_ep = Some(ep),
+            Err(err) => {
+                if let Some(ep) = slot_ep {
+                    ep.close().await;
+                }
+                return Err(err);
+            }
+        }
+        if settings.ui.is_stopped() {
+            for ep in [code_ep, slot_ep].into_iter().flatten() {
+                ep.close().await;
+            }
+            return Err(crate::ui::Stopped.into());
+        }
+        match pairing::open(settings, &pairing, pairing::MIN_WORDS).await {
+            Ok(rv) => {
+                if settings.ui.is_stopped() {
+                    rv.close().await;
+                    for ep in [code_ep, slot_ep].into_iter().flatten() {
+                        ep.close().await;
+                    }
+                    return Err(crate::ui::Stopped.into());
+                }
+                rendezvous = Some(rv);
+            }
+            Err(err) => {
+                for ep in [code_ep, slot_ep].into_iter().flatten() {
+                    ep.close().await;
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        settings.ui.step(crate::app::Step::WaitingForPeer);
+    }
+    let rendezvous_ep = rendezvous.as_ref().map(pairing::Rendezvous::endpoint);
+
+    let result = async {
+        let mut progress = Progress::with_ui("chat", false, settings.ui.clone());
+        let admission = admit_app(
+            settings,
+            &pairing,
+            code_ep.as_ref().zip(rendezvous),
+            server.clone().zip(slot_ep.clone()),
+            &mut progress,
+        )
+        .await?;
+        match admission {
+            Admission::Code(linked) => {
+                let ep = code_ep
+                    .as_ref()
+                    .context("a code admission has its endpoint")?;
+                let _busy = slot_ep.as_ref().map(|slot_ep| {
+                    network::refuse_while_busy_with(
+                        slot_ep,
+                        server.clone(),
+                        network::CHAT_BUSY_REASON,
+                    )
+                });
+                let session = Session {
+                    redial: None,
+                    acceptor: Acceptor::Endpoint,
+                    admission: "code".into(),
+                    name: None,
+                };
+                conversation_app(
+                    ep,
+                    linked,
+                    session,
+                    crate::app::ChatAdmission::Code,
+                    settings,
+                    &options,
+                    commands,
+                )
+                .await
+            }
+            Admission::Peer {
+                conn,
+                handshake,
+                admitted,
+            } => {
+                for ep in [rendezvous_ep.as_ref(), code_ep.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    ep.close().await;
+                }
+                let (slot_ep, server) = (
+                    slot_ep.as_ref().context("a peer admission has its slot")?,
+                    server.clone().context("a peer admission has its slot")?,
+                );
+                let Handshake {
+                    mut send, mut recv, ..
+                } = handshake;
+                let received = tokio::select! {
+                    res = greet(&mut send, &mut recv, 0, settings.timeout) => res?,
+                    () = settings.ui.stopped() => {
+                        conn.close(0u32.into(), b"stopped");
+                        return Err(crate::ui::Stopped.into());
+                    }
+                };
+                let linked = Linked {
+                    conn,
+                    send,
+                    recv,
+                    received,
+                };
+                let peer_name = admitted.name.clone();
+                let session = Session {
+                    redial: None,
+                    acceptor: Acceptor::Slot {
+                        server,
+                        machine: admitted.machine,
+                    },
+                    admission: format!("paired machine {peer_name}"),
+                    name: Some(peer_name.clone()),
+                };
+                conversation_app(
+                    slot_ep,
+                    linked,
+                    session,
+                    crate::app::ChatAdmission::PairedMachine { peer: peer_name },
+                    settings,
+                    &options,
+                    commands,
+                )
+                .await
+            }
+        }
+    }
+    .await;
+    for ep in [rendezvous_ep, code_ep, slot_ep].into_iter().flatten() {
+        ep.close().await;
+    }
+    result
+}
+
+/// Like [`admit`]: once the code failed, paired machines may still join; the app
+/// is told with [`crate::app::Warning::CodeEnded`].
+async fn admit_app(
+    settings: &Settings,
+    pairing: &pairing::Options,
+    code: Option<(&Endpoint, pairing::Rendezvous)>,
+    peer: Option<(Arc<slot::Server>, Endpoint)>,
+    progress: &mut Progress,
+) -> Result<Admission> {
+    let claimed = AtomicBool::new(false);
+    let claim = || !claimed.swap(true, Ordering::SeqCst);
+    let (mut by_code, by_peer) = (code.is_some(), peer.is_some());
+    let code_admission = async {
+        let (ep, rendezvous) = code.context("no code path")?;
+        let side = pairing::Side::Create(rendezvous);
+        let (peer, _) = pairing::pair_chat(settings, pairing, ep, side, progress).await?;
+        ensure!(claim(), "a paired machine joined first");
+        settings.ui.step(crate::app::Step::Connecting);
+        let conn = tokio::select! {
+            res = timeout(settings.timeout, async {
+                loop {
+                    let conn = files::accept_receiver(ep, peer).await?;
+                    if conn.alpn() == ALPN {
+                        break Ok::<_, anyhow::Error>(conn);
+                    }
+                    conn.close(1u32.into(), b"expected chat protocol");
+                }
+            }) => res.context("paired chat peer did not connect over iroh")??,
+            () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+        };
+        let (send, recv, received) = tokio::select! {
+            res = handshake(&conn, false, 0, settings.timeout) => res?,
+            () = settings.ui.stopped() => {
+                conn.close(0u32.into(), b"stopped");
+                return Err(crate::ui::Stopped.into());
+            }
+        };
+        Ok(Admission::Code(Linked {
+            conn,
+            send,
+            recv,
+            received,
+        }))
+    };
+    let peer_admission = async {
+        let (server, ep) = peer.context("no peer path")?;
+        let pending = network::Pending::default();
+        let mut attempts = JoinSet::new();
+        loop {
+            tokio::select! {
+                incoming = ep.accept() => {
+                    let incoming = incoming.context("chat endpoint closed")?;
+                    let Some((incoming, mut handshaking)) = pending.screen(incoming) else {
+                        continue;
+                    };
+                    let server = server.clone();
+                    attempts.spawn(async move {
+                        slot::accept_stream(&server, incoming, "chat", &mut handshaking).await
+                    });
+                }
+                Some(done) = attempts.join_next(), if !attempts.is_empty() => {
+                    let Ok(Some((conn, handshake))) = done else { continue };
+                    let Some(admitted) = handshake.peer.clone() else { continue };
+                    if claim() {
+                        return Ok(Admission::Peer { conn, handshake, admitted });
+                    }
+                    conn.close(network::BUSY.into(), network::CHAT_BUSY_REASON);
+                }
+            }
+        }
+    };
+    tokio::pin!(code_admission, peer_admission);
+    loop {
+        tokio::select! {
+            result = &mut code_admission, if by_code => match result {
+                Ok(admission) => return Ok(admission),
+                Err(error)
+                    if by_peer
+                        && !claimed.load(Ordering::SeqCst)
+                        && !settings.ui.is_stopped() =>
+                {
+                    note!(
+                        "code pairing failed: {}; paired machines may still join",
+                        settings.redact(format!("{error:#}"))
+                    );
+                    by_code = false;
+                    settings.ui.warning(crate::app::Warning::CodeEnded {
+                        expired: crate::app::marked::<pairing::CodeExpired>(&error),
+                    });
+                    settings.ui.step(crate::app::Step::WaitingForPeer);
+                }
+                Err(error) => return Err(error),
+            },
+            result = &mut peer_admission, if by_peer => return result,
+            // The code path ends by itself when stopped, telling the joiner.
+            () = settings.ui.stopped(), if !by_code => return Err(crate::ui::Stopped.into()),
+        }
+    }
+}
+
+/// Joins a chat by one-use code for the desktop app (mandatory 6-digit number check).
+pub(crate) async fn connect_code_app(
+    settings: &Settings,
+    code: &str,
+    commands: mpsc::UnboundedReceiver<crate::app::ChatCommand>,
+) -> Result<crate::app::Outcome> {
+    settings.ui.check_stopped()?;
+    let options = app_chat_options();
+    let pairing = pairing::Options {
+        pairing_timeout: options.pairing_timeout,
+        no_verify: false,
+    };
+    pairing::check_code(code)?;
+    pairing.validate(settings)?;
+    settings.ui.step(crate::app::Step::Registering);
+    let alpns = vec![ALPN.to_vec(), iroh_blobs::ALPN.to_vec()];
+    let ep = network::bind(settings, alpns).await?;
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        return Err(crate::ui::Stopped.into());
+    }
+    let joiner = match pairing::prepare_join(settings).await {
+        Ok(joiner) => joiner,
+        Err(err) => {
+            ep.close().await;
+            return Err(err);
+        }
+    };
+    let result = async {
+        let mut progress = Progress::with_ui("chat", false, settings.ui.clone());
+        let side = pairing::Side::Join(code, joiner);
+        let (_, addr) = pairing::pair_chat(settings, &pairing, &ep, side, &mut progress).await?;
+        let addr = addr.context("the creator's address comes with the code")?;
+        settings.ui.step(crate::app::Step::Connecting);
+        let conn = tokio::select! {
+            res = timeout(settings.timeout, ep.connect(addr.clone(), ALPN)) => {
+                res.context("paired chat peer did not connect over iroh")??
+            }
+            () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+        };
+        let (send, recv, received) = tokio::select! {
+            res = handshake(&conn, true, 0, settings.timeout) => res?,
+            () = settings.ui.stopped() => {
+                conn.close(0u32.into(), b"stopped");
+                return Err(crate::ui::Stopped.into());
+            }
+        };
+        let linked = Linked {
+            conn,
+            send,
+            recv,
+            received,
+        };
+        let session = Session {
+            redial: Some(Redial::Code(addr)),
+            acceptor: Acceptor::Endpoint,
+            admission: "code".into(),
+            name: None,
+        };
+        conversation_app(
+            &ep,
+            linked,
+            session,
+            crate::app::ChatAdmission::Code,
+            settings,
+            &options,
+            commands,
+        )
+        .await
+    }
+    .await;
+    ep.close().await;
+    result
+}
+
+/// Joins a paired machine's open chat slot for the desktop app.
+pub(crate) async fn connect_peer_app(
+    settings: &Settings,
+    peer: &str,
+    commands: mpsc::UnboundedReceiver<crate::app::ChatCommand>,
+) -> Result<crate::app::Outcome> {
+    settings.ui.check_stopped()?;
+    crate::identity::check_slot_name(peer)?;
+    let options = app_chat_options();
+    let target = format!("peer:{peer}");
+    let destination = target::Destination::parse(&target, &[]).await?;
+    let remote = Arc::new(destination.target.remote(
+        "chat connect",
+        Protocol::Chat,
+        &destination.addrs,
+        settings,
+    )?);
+    settings.ui.step(crate::app::Step::Registering);
+    let alpns = vec![iroh_blobs::ALPN.to_vec()];
+    let ep = if settings.direct_only {
+        network::bind(settings, alpns).await?
+    } else {
+        network::bind_resolving(settings, alpns).await?
+    };
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        return Err(crate::ui::Stopped.into());
+    }
+    let result = async {
+        settings.ui.step(crate::app::Step::Connecting);
+        let (conn, handshake) = tokio::select! {
+            res = slot::connect_stream(&ep, &remote, Protocol::Chat, settings) => res?,
+            () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+        };
+        let Handshake {
+            mut send, mut recv, ..
+        } = handshake;
+        let received = tokio::select! {
+            res = greet(&mut send, &mut recv, 0, settings.timeout) => match res {
+                Ok(received) => received,
+                Err(error) => {
+                    let closed = timeout(Duration::from_secs(1), conn.closed()).await;
+                    return Err(match closed {
+                        Ok(ConnectionError::ApplicationClosed(close))
+                            if u64::from(close.error_code) == u64::from(network::BUSY) =>
+                        {
+                            anyhow::Error::new(ChatBusy {
+                                peer: remote.peer.clone(),
+                                message: format!(
+                                    "{} {}",
+                                    remote.peer,
+                                    network::busy_message(&close.reason)
+                                ),
+                            })
+                        }
+                        _ => error.context(format!("{} did not complete the chat greeting", remote.peer)),
+                    });
+                }
+            },
+            () = settings.ui.stopped() => {
+                conn.close(0u32.into(), b"stopped");
+                return Err(crate::ui::Stopped.into());
+            }
+        };
+        let linked = Linked {
+            conn,
+            send,
+            recv,
+            received,
+        };
+        let peer_name = remote.peer.clone();
+        let session = Session {
+            redial: Some(Redial::Slot(remote)),
+            acceptor: Acceptor::Endpoint,
+            admission: format!("paired machine {peer_name}"),
+            name: Some(peer_name.clone()),
+        };
+        conversation_app(
+            &ep,
+            linked,
+            session,
+            crate::app::ChatAdmission::PairedMachine { peer: peer_name },
+            settings,
+            &options,
+            commands,
+        )
+        .await
+    }
+    .await;
+    ep.close().await;
+    result
+}
+
+async fn conversation_app(
+    ep: &Endpoint,
+    first: Linked,
+    session: Session,
+    admission_info: crate::app::ChatAdmission,
+    settings: &Settings,
+    options: &ChatOptions,
+    mut commands: mpsc::UnboundedReceiver<crate::app::ChatCommand>,
+) -> Result<crate::app::Outcome> {
+    let Session {
+        redial,
+        acceptor,
+        admission,
+        name,
+    } = session;
+    let peer = first.conn.remote_id();
+    let (tx, mut rx) = mpsc::channel(32);
+    let (confirmations, mut confirmation_requests) = mpsc::channel::<ConfirmationRequest>(1);
+    let mut chat = Conversation {
+        ep,
+        settings,
+        options,
+        peer,
+        redial,
+        admission,
+        who: name.unwrap_or_else(|| "peer".to_owned()),
+        link: None,
+        generation: 0,
+        lost: None,
+        linking: None,
+        jobs: JoinSet::new(),
+        tx,
+        outgoing: None,
+        incoming: None,
+        preparing: None,
+        next_id: 1,
+        last_incoming: 0,
+        confirmations,
+        sent: 0,
+        unacked: VecDeque::new(),
+        received: 0,
+        forms: None,
+        form: None,
+        transfers: Transfers::default(),
+    };
+    chat.install(first.conn, first.send, first.recv);
+    let tx = chat.tx.clone();
+    let endpoint = ep.clone();
+    match acceptor {
+        Acceptor::Endpoint => chat.jobs.spawn(async move {
+            loop {
+                let conn = files::accept_receiver(&endpoint, peer).await?;
+                tx.send(Event::Connection(conn)).await?;
+            }
+        }),
+        Acceptor::Slot { server, machine } => chat
+            .jobs
+            .spawn(accept_on_slot(endpoint, server, machine, peer, tx)),
+    };
+    settings.ui.chat(crate::app::ChatEvent::Ready {
+        admission: admission_info,
+    });
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut heartbeat = Instant::now();
+    let mut peer_left = false;
+    let result = async {
+        loop {
+            tokio::select! {
+                () = settings.ui.stopped() => {
+                    chat.leave().await;
+                    break;
+                }
+                cmd = commands.recv() => match cmd {
+                    None => {
+                        chat.leave().await;
+                        break;
+                    }
+                    Some(cmd) => {
+                        if chat.app_command(cmd).await? {
+                            break;
+                        }
+                    }
+                },
+                event = rx.recv() => {
+                    if chat.event(event.context("chat event channel closed")?).await? {
+                        peer_left = true;
+                        break;
+                    }
+                }
+                Some(request) = confirmation_requests.recv() => {
+                    if let Some(offer) = chat
+                        .incoming
+                        .as_mut()
+                        .filter(|offer| offer.id == request.id && offer.download.is_some())
+                    {
+                        if let Some(app_ui) = settings.ui.app().cloned() {
+                            let task = chat.jobs.spawn(async move {
+                                let accepted = app_ui
+                                    .ask_replace(request.existing)
+                                    .await
+                                    .unwrap_or(false);
+                                let _ = request.reply.send(accepted);
+                                Ok(())
+                            });
+                            if let Some(prev) = offer.confirm_task.replace(task) {
+                                prev.abort();
+                            }
+                        } else {
+                            let _ = request.reply.send(false);
+                        }
+                    } else {
+                        let _ = request.reply.send(false);
+                    }
+                }
+                job = chat.jobs.join_next(), if !chat.jobs.is_empty() => {
+                    if let Some(result) = job {
+                        match result {
+                            Err(error) if error.is_cancelled() => continue,
+                            other => other??,
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if chat.lost.is_some_and(|lost| lost.elapsed() >= RECONNECT_WINDOW) {
+                        return Err(anyhow::Error::new(ChatLost(format!(
+                            "{} unreachable for {} s; chat ended",
+                            chat.who,
+                            RECONNECT_WINDOW.as_secs()
+                        ))));
+                    }
+                    let broken = chat.link.as_mut().and_then(|link| {
+                        link.broken.take_if(|(at, _)| at.elapsed() >= WRITE_GRACE)
+                    });
+                    if let Some((_, error)) = broken {
+                        chat.lose(&error).await;
+                    }
+                    if chat.link.is_some() && heartbeat.elapsed() >= Duration::from_secs(10) {
+                        chat.send(Message::Ping).await;
+                        heartbeat = Instant::now();
+                    }
+                    if chat.outgoing.as_ref().is_some_and(|offer| Instant::now() >= offer.expires) {
+                        let id = chat.outgoing.as_ref().unwrap().id;
+                        chat.clear_outgoing().await;
+                        chat.send(Message::Withdraw { id }).await;
+                        chat.emit_offer_status(id, true, crate::app::ChatOfferStatus::Expired);
+                    }
+                    if chat
+                        .incoming
+                        .as_ref()
+                        .and_then(|o| o.expires)
+                        .is_some_and(|expires| Instant::now() >= expires)
+                    {
+                        let offer = chat.incoming.take().unwrap();
+                        if let Some(job) = offer.download {
+                            job.abort();
+                        }
+                        if let Some(task) = offer.confirm_task {
+                            task.abort();
+                        }
+                        chat.send(Message::Result { id: offer.id, received: false }).await;
+                        chat.emit_offer_status(offer.id, false, crate::app::ChatOfferStatus::Expired);
+                    }
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    let undelivered = chat.unacked.len();
+    chat.jobs.abort_all();
+    while chat.jobs.join_next().await.is_some() {}
+    chat.clear_outgoing().await;
+    if let Some(mut link) = chat.link.take() {
+        if result.is_ok() {
+            let _ = link.send.finish();
+            let _ = timeout(Duration::from_secs(1), link.send.stopped()).await;
+        }
+        link.conn.close(0u32.into(), b"chat ended");
+    }
+    result?;
+    Ok(crate::app::Outcome::ChatEnded {
+        peer_left,
+        undelivered,
+    })
+}
+
 struct Outgoing {
     id: u64,
     prepared: Arc<PreparedSend>,
@@ -664,8 +1376,11 @@ struct Incoming {
     /// Display name, already made safe for the terminal.
     name: String,
     bytes: u64,
+    #[allow(dead_code)]
+    files: usize,
     requested: Option<PathBuf>,
     download: Option<AbortHandle>,
+    confirm_task: Option<AbortHandle>,
     expires: Option<Instant>,
     replacement: files::Replacement,
     hidden: bool,
@@ -720,12 +1435,55 @@ enum Event {
     },
     Downloaded {
         id: u64,
-        result: Result<()>,
+        result: Result<files::Received>,
     },
     Served {
         id: u64,
         result: Result<()>,
     },
+}
+
+/// File transfers under way, by offer and direction, for the desktop app. Their
+/// progress comes from other tasks and is dropped once the offer has another
+/// status, so that none follows its final one.
+#[derive(Clone, Default)]
+struct Transfers(Arc<std::sync::Mutex<HashSet<(u64, bool)>>>);
+
+impl Transfers {
+    fn active(&self) -> std::sync::MutexGuard<'_, HashSet<(u64, bool)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn status(
+        &self,
+        ui: &crate::ui::Ui,
+        id: u64,
+        outgoing: bool,
+        status: crate::app::ChatOfferStatus,
+    ) {
+        let mut active = self.active();
+        if matches!(status, crate::app::ChatOfferStatus::Transferring { .. }) {
+            active.insert((id, outgoing));
+        } else {
+            active.remove(&(id, outgoing));
+        }
+        ui.chat(crate::app::ChatEvent::OfferStatus {
+            id,
+            outgoing,
+            status,
+        });
+    }
+
+    fn progress(&self, ui: &crate::ui::Ui, id: u64, outgoing: bool, done: u64, total: u64) {
+        let active = self.active();
+        if active.contains(&(id, outgoing)) {
+            ui.chat(crate::app::ChatEvent::OfferStatus {
+                id,
+                outgoing,
+                status: crate::app::ChatOfferStatus::Transferring { done, total },
+            });
+        }
+    }
 }
 
 /// The set owns every background future; dropping the conversation cancels all work.
@@ -762,6 +1520,7 @@ struct Conversation<'a> {
     forms: Option<offer_form::Forms>,
     /// The incoming offer whose form was opened.
     form: Option<u64>,
+    transfers: Transfers,
 }
 
 /// How a conversation reconnects and accepts its participant's connections.
@@ -824,6 +1583,7 @@ async fn conversation(
         received: 0,
         forms: input.forms().filter(|_| options.auto_cmd),
         form: None,
+        transfers: Transfers::default(),
     };
     chat.install(first.conn, first.send, first.recv);
     let tx = chat.tx.clone();
@@ -1035,20 +1795,45 @@ impl Conversation<'_> {
         link.reader.abort();
         link.conn.close(RECONNECTING.into(), b"reconnecting");
         let mut cancelled = self.outgoing.is_some() || self.incoming.is_some();
-        if let Some((_, job, _)) = self.preparing.take() {
+        if let Some((id, job, _)) = self.preparing.take() {
             job.abort();
             cancelled = true;
+            self.emit_offer_status(id, true, crate::app::ChatOfferStatus::Cancelled);
+        }
+        if let Some(id) = self.outgoing.as_ref().map(|offer| offer.id) {
+            self.emit_offer_status(id, true, crate::app::ChatOfferStatus::Cancelled);
         }
         self.clear_outgoing().await;
-        if let Some(job) = self.incoming.take().and_then(|offer| offer.download) {
-            job.abort();
+        if let Some(offer) = self.incoming.take() {
+            if let Some(job) = offer.download {
+                job.abort();
+            }
+            if let Some(task) = offer.confirm_task {
+                task.abort();
+            }
+            self.emit_offer_status(offer.id, false, crate::app::ChatOfferStatus::Cancelled);
         }
-        if cancelled {
+        if cancelled && self.settings.ui.is_terminal() {
             alert!(
                 "File offers cancelled by the connection loss; no successful publication was confirmed."
             );
         }
         true
+    }
+
+    fn emit_offer_status(&self, id: u64, outgoing: bool, status: crate::app::ChatOfferStatus) {
+        self.transfers
+            .status(&self.settings.ui, id, outgoing, status);
+    }
+
+    /// The app view of one file transfer, which reports its progress as offer
+    /// statuses; `None` in the terminal.
+    fn transfer_ui(&self, id: u64, outgoing: bool) -> Option<crate::ui::Ui> {
+        let parent = self.settings.ui.app()?;
+        let (transfers, ui) = (self.transfers.clone(), self.settings.ui.clone());
+        Some(crate::ui::Ui::App(parent.for_incoming(
+            move |done, total| transfers.progress(&ui, id, outgoing, done, total),
+        )))
     }
 
     /// Handles a lost connection: texts are kept for resending and the
@@ -1062,15 +1847,20 @@ impl Conversation<'_> {
             self.settings.redact(format!("{error:#}"))
         );
         self.lost = Some(Instant::now());
+        self.settings.ui.chat(crate::app::ChatEvent::Reconnecting);
         let window = RECONNECT_WINDOW.as_secs();
         let Some(redial) = self.redial.clone() else {
-            alert!(
-                "Connection lost; waiting up to {window} s for {} to reconnect…",
-                self.who
-            );
+            if self.settings.ui.is_terminal() {
+                alert!(
+                    "Connection lost; waiting up to {window} s for {} to reconnect…",
+                    self.who
+                );
+            }
             return;
         };
-        alert!("Connection lost; reconnecting for up to {window} s…");
+        if self.settings.ui.is_terminal() {
+            alert!("Connection lost; reconnecting for up to {window} s…");
+        }
         let ep = self.ep.clone();
         let tx = self.tx.clone();
         let settings = self.settings.clone();
@@ -1150,7 +1940,9 @@ impl Conversation<'_> {
 
     async fn leave(&mut self) {
         self.send(Message::Quit).await;
-        note!("Chat ended.");
+        if self.settings.ui.is_terminal() {
+            note!("Chat ended.");
+        }
     }
 
     fn connected(&self) -> Result<()> {
@@ -1185,8 +1977,21 @@ impl Conversation<'_> {
         self.sent += 1;
         let seq = self.sent;
         self.unacked.push_back((seq, text.clone()));
+        if !self.settings.ui.is_terminal() {
+            self.settings.ui.chat(crate::app::ChatEvent::Message {
+                seq,
+                text: progress::safe_multiline(&text),
+                incoming: false,
+            });
+        }
         if self.link.is_none() {
-            note!("Not connected; the message will be sent after reconnection.");
+            if self.settings.ui.is_terminal() {
+                note!("Not connected; the message will be sent after reconnection.");
+            } else {
+                self.settings.ui.chat(crate::app::ChatEvent::Notice(
+                    "Not connected; the message will be sent after reconnection.".into(),
+                ));
+            }
             return Ok(());
         }
         self.send(Message::Text { seq, text }).await;
@@ -1316,6 +2121,123 @@ impl Conversation<'_> {
         if let Some(transfer) = transfer {
             note!("Transfer: {transfer}");
         }
+    }
+
+    async fn app_command(&mut self, command: crate::app::ChatCommand) -> Result<bool> {
+        use crate::app::{ChatCommand, ChatEvent, ChatOfferStatus};
+        match command {
+            ChatCommand::SendText(raw) => {
+                let Some(text) = prepare_multiline(&raw) else {
+                    return Ok(false);
+                };
+                if text.len() > TEXT_LIMIT {
+                    self.settings
+                        .ui
+                        .chat(ChatEvent::Notice(safe_text(&text_too_long().to_string())));
+                    return Ok(false);
+                }
+                if let Err(err) = self.say(text).await {
+                    self.settings
+                        .ui
+                        .chat(ChatEvent::Notice(safe_text(&err.to_string())));
+                }
+            }
+            ChatCommand::SendOffer(path) => {
+                if self.preparing.is_some() || self.outgoing.is_some() {
+                    self.settings
+                        .ui
+                        .chat(ChatEvent::Notice("A file offer is already pending.".into()));
+                    return Ok(false);
+                }
+                if let Err(err) = self.connected() {
+                    self.settings
+                        .ui
+                        .chat(ChatEvent::Notice(safe_text(&err.to_string())));
+                    return Ok(false);
+                }
+                let id = self.next_id;
+                self.next_id = id.checked_add(1).context("file offer counter exhausted")?;
+                let display_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(safe_text)
+                    .unwrap_or_else(|| safe_text(&path.display().to_string()));
+                let tx = self.tx.clone();
+                let deadline = Duration::from_secs_f64(self.options.transfer_timeout);
+                let source = path.clone();
+                let job = self.jobs.spawn(async move {
+                    let result = timeout(deadline, PreparedSend::new(&source, true))
+                        .await
+                        .context("file preparation timed out")
+                        .and_then(|r| r);
+                    tx.send(Event::Prepared { id, result }).await?;
+                    Ok(())
+                });
+                self.preparing = Some((id, job, path));
+                self.emit_offer_status(id, true, ChatOfferStatus::Preparing { name: display_name });
+            }
+            ChatCommand::CancelOffer => {
+                if let Some((id, job, _)) = self.preparing.take() {
+                    job.abort();
+                    self.emit_offer_status(id, true, ChatOfferStatus::Cancelled);
+                } else if let Some(id) = self.outgoing.as_ref().map(|o| o.id) {
+                    self.clear_outgoing().await;
+                    self.send(Message::Withdraw { id }).await;
+                    self.emit_offer_status(id, true, ChatOfferStatus::Cancelled);
+                }
+            }
+            ChatCommand::AcceptOffer { id, folder } => {
+                let valid = self
+                    .incoming
+                    .as_ref()
+                    .is_some_and(|o| o.id == id && o.requested.is_none());
+                if !valid {
+                    return Ok(false);
+                }
+                if files::check_destination(&folder).is_err() {
+                    self.settings.ui.chat(ChatEvent::Notice(
+                        "The chosen folder does not exist or cannot be written.".into(),
+                    ));
+                    return Ok(false);
+                }
+                let offer = self.incoming.as_mut().unwrap();
+                offer.requested = Some(folder);
+                offer.replacement = files::Replacement::Ask;
+                offer.hidden = false;
+                offer.expires =
+                    Some(Instant::now() + Duration::from_secs_f64(self.options.transfer_timeout));
+                self.emit_offer_status(id, false, ChatOfferStatus::Accepted);
+                self.send(Message::Accept { id }).await;
+            }
+            ChatCommand::RejectOffer { id } => {
+                if !self.incoming.as_ref().is_some_and(|o| o.id == id) {
+                    return Ok(false);
+                }
+                let offer = self.incoming.take().unwrap();
+                if let Some(job) = offer.download {
+                    job.abort();
+                }
+                if let Some(task) = offer.confirm_task {
+                    task.abort();
+                }
+                if offer.requested.is_none() {
+                    self.send(Message::Reject { id }).await;
+                    self.emit_offer_status(id, false, ChatOfferStatus::Refused);
+                } else {
+                    self.send(Message::Result {
+                        id,
+                        received: false,
+                    })
+                    .await;
+                    self.emit_offer_status(id, false, ChatOfferStatus::Cancelled);
+                }
+            }
+            ChatCommand::Quit => {
+                self.leave().await;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn command(&mut self, line: &str) -> Result<()> {
@@ -1480,8 +2402,12 @@ impl Conversation<'_> {
                 if let Some(ConnectionError::ApplicationClosed(close)) = conn.close_reason()
                     && u64::from(close.error_code) == 0
                 {
-                    self.tell(Mark::Info, format!("{} ended the chat.", self.subject()));
-                    self.report_undelivered();
+                    if self.settings.ui.is_terminal() {
+                        self.tell(Mark::Info, format!("{} ended the chat.", self.subject()));
+                        self.report_undelivered();
+                    } else {
+                        self.settings.ui.chat(crate::app::ChatEvent::PeerLeft);
+                    }
                     return Ok(true);
                 }
                 self.lose(&error).await;
@@ -1492,6 +2418,13 @@ impl Conversation<'_> {
                 self.abandon().await;
                 self.install(linked.conn, linked.send, linked.recv);
                 self.lost = None;
+                // The acknowledgements of these texts were lost with the connection.
+                let acked = self.unacked.iter().map(|(seq, _)| *seq);
+                if let Some(seq) = acked.filter(|seq| *seq <= linked.received).max() {
+                    self.settings
+                        .ui
+                        .chat(crate::app::ChatEvent::MessageAcked { seq });
+                }
                 self.unacked.retain(|(seq, _)| *seq > linked.received);
                 let pending: Vec<_> = self.unacked.iter().cloned().collect();
                 for (seq, text) in &pending {
@@ -1503,9 +2436,15 @@ impl Conversation<'_> {
                         return Ok(false);
                     }
                 }
-                match pending.len() {
-                    0 => done!("Reconnected."),
-                    count => done!("Reconnected; {count} pending message(s) resent."),
+                if self.settings.ui.is_terminal() {
+                    match pending.len() {
+                        0 => done!("Reconnected."),
+                        count => done!("Reconnected; {count} pending message(s) resent."),
+                    }
+                } else {
+                    self.settings.ui.chat(crate::app::ChatEvent::Reconnected {
+                        resent: pending.len(),
+                    });
                 }
             }
             Event::Prepared { id, result } => {
@@ -1524,10 +2463,21 @@ impl Conversation<'_> {
                 let prepared = match result {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        alert!(
-                            "Cannot offer file: {}",
-                            self.settings.redact(format!("{error:#}"))
-                        );
+                        if self.settings.ui.is_terminal() {
+                            alert!(
+                                "Cannot offer file: {}",
+                                self.settings.redact(format!("{error:#}"))
+                            );
+                        } else {
+                            self.emit_offer_status(
+                                id,
+                                true,
+                                crate::app::ChatOfferStatus::Failed(app_offer_error(
+                                    self.settings,
+                                    &error,
+                                )),
+                            );
+                        }
                         return Ok(false);
                     }
                 };
@@ -1539,16 +2489,38 @@ impl Conversation<'_> {
                 };
                 if !self.send(offer).await {
                     let _ = prepared.store.shutdown().await;
-                    alert!("Cannot offer file: the connection was lost.");
+                    if self.settings.ui.is_terminal() {
+                        alert!("Cannot offer file: the connection was lost.");
+                    } else {
+                        self.emit_offer_status(
+                            id,
+                            true,
+                            crate::app::ChatOfferStatus::Failed("The connection was lost.".into()),
+                        );
+                    }
                     return Ok(false);
                 }
-                note!(
-                    "File offered: {} — {}, {}; waiting for {} to /receive.",
-                    safe_text(&prepared.name),
-                    progress::size(prepared.bytes),
-                    progress::file_count(prepared.files),
-                    self.who
-                );
+                let safe_name = safe_text(&prepared.name);
+                if self.settings.ui.is_terminal() {
+                    note!(
+                        "File offered: {} — {}, {}; waiting for {} to /receive.",
+                        safe_name,
+                        progress::size(prepared.bytes),
+                        progress::file_count(prepared.files),
+                        self.who
+                    );
+                } else {
+                    self.settings
+                        .ui
+                        .chat(crate::app::ChatEvent::Offer(crate::app::ChatOffer {
+                            id,
+                            outgoing: true,
+                            name: safe_name,
+                            bytes: prepared.bytes,
+                            files: prepared.files,
+                        }));
+                    self.emit_offer_status(id, true, crate::app::ChatOfferStatus::Pending);
+                }
                 self.outgoing = Some(Outgoing {
                     id,
                     prepared: Arc::new(prepared),
@@ -1579,13 +2551,36 @@ impl Conversation<'_> {
                 }
                 let prepared = offer.prepared.clone();
                 let id = offer.id;
+                let total_bytes = prepared.bytes;
                 offer.serving = Some(conn.clone());
                 let tx = self.tx.clone();
                 let expires = offer.expires;
                 let no_progress = self.options.no_progress;
+                let app_ui = self.transfer_ui(id, true);
+                if app_ui.is_some() {
+                    self.emit_offer_status(
+                        id,
+                        true,
+                        crate::app::ChatOfferStatus::Transferring {
+                            done: 0,
+                            total: total_bytes,
+                        },
+                    );
+                }
                 self.jobs.spawn(async move {
-                    let mut progress = Progress::lines("send", !no_progress);
-                    progress.phase("serving accepted chat file offer", None);
+                    let mut progress = match app_ui {
+                        Some(ui) => {
+                            let mut p = Progress::with_ui("send", false, ui);
+                            p.app_step(crate::app::Step::Transferring);
+                            p.step("serving accepted chat file offer", Some(total_bytes));
+                            p
+                        }
+                        None => {
+                            let mut p = Progress::lines("send", !no_progress);
+                            p.phase("serving accepted chat file offer", None);
+                            p
+                        }
+                    };
                     let result = timeout_at(
                         expires,
                         files::serve_blobs(prepared.store.as_ref(), conn.clone(), &mut progress),
@@ -1602,17 +2597,53 @@ impl Conversation<'_> {
             }
             Event::Downloaded { id, result } => {
                 if self.incoming.as_ref().is_some_and(|o| o.id == id) {
-                    self.incoming = None;
+                    let offer = self.incoming.take().unwrap();
+                    if let Some(task) = offer.confirm_task {
+                        task.abort();
+                    }
                     self.send(Message::Result {
                         id,
                         received: result.is_ok(),
                     })
                     .await;
-                    if let Err(error) = result {
-                        alert!(
-                            "File reception failed: {}",
-                            self.settings.redact(format!("{error:#}"))
-                        );
+                    match result {
+                        Ok(received) => {
+                            if !self.settings.ui.is_terminal() {
+                                let folder = offer
+                                    .requested
+                                    .map(|p| std::path::absolute(&p).unwrap_or(p));
+                                let path = folder.map(|dir| match received.tops.as_slice() {
+                                    [top] => dir.join(top),
+                                    _ => dir,
+                                });
+                                self.emit_offer_status(
+                                    id,
+                                    false,
+                                    crate::app::ChatOfferStatus::Completed {
+                                        path,
+                                        files: received.files,
+                                        bytes: received.bytes,
+                                    },
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            if self.settings.ui.is_terminal() {
+                                alert!(
+                                    "File reception failed: {}",
+                                    self.settings.redact(format!("{error:#}"))
+                                );
+                            } else {
+                                self.emit_offer_status(
+                                    id,
+                                    false,
+                                    crate::app::ChatOfferStatus::Failed(app_offer_error(
+                                        self.settings,
+                                        &error,
+                                    )),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1620,10 +2651,21 @@ impl Conversation<'_> {
                 if self.outgoing.as_ref().is_some_and(|o| o.id == id)
                     && let Err(error) = result
                 {
-                    alert!(
-                        "File serving failed: {}",
-                        self.settings.redact(format!("{error:#}"))
-                    );
+                    if self.settings.ui.is_terminal() {
+                        alert!(
+                            "File serving failed: {}",
+                            self.settings.redact(format!("{error:#}"))
+                        );
+                    } else {
+                        self.emit_offer_status(
+                            id,
+                            true,
+                            crate::app::ChatOfferStatus::Failed(app_offer_error(
+                                self.settings,
+                                &error,
+                            )),
+                        );
+                    }
                 }
             }
         }
@@ -1708,7 +2750,15 @@ impl Conversation<'_> {
             Message::Text { seq, text } => {
                 if seq > self.received {
                     self.received = seq;
-                    progress::said(&self.who, &text);
+                    if self.settings.ui.is_terminal() {
+                        progress::said(&self.who, &text);
+                    } else {
+                        self.settings.ui.chat(crate::app::ChatEvent::Message {
+                            seq,
+                            text: progress::safe_multiline(&text),
+                            incoming: true,
+                        });
+                    }
                 }
                 // Debug builds only: lets a test leave the chat between a
                 // displayed message and its acknowledgement.
@@ -1725,6 +2775,9 @@ impl Conversation<'_> {
                 while self.unacked.front().is_some_and(|(sent, _)| *sent <= seq) {
                     self.unacked.pop_front();
                 }
+                self.settings
+                    .ui
+                    .chat(crate::app::ChatEvent::MessageAcked { seq });
             }
             Message::Offer {
                 id,
@@ -1739,35 +2792,55 @@ impl Conversation<'_> {
                 self.last_incoming = id;
                 if self.incoming.is_some() || bytes > self.options.max_bytes {
                     self.send(Message::Reject { id }).await;
-                    alert!(
-                        "Incoming file offer rejected: another offer is pending or it exceeds --max-bytes."
-                    );
+                    if self.settings.ui.is_terminal() {
+                        alert!(
+                            "Incoming file offer rejected: another offer is pending or it exceeds --max-bytes."
+                        );
+                    } else {
+                        self.settings.ui.chat(crate::app::ChatEvent::Notice(
+                            "An incoming file offer was refused because another offer is pending or it exceeds 10 GiB.".into(),
+                        ));
+                    }
                 } else {
                     let name = safe_text(&name);
-                    let answer = if self.forms.is_some() {
-                        ""
+                    if self.settings.ui.is_terminal() {
+                        let answer = if self.forms.is_some() {
+                            ""
+                        } else {
+                            " Use /receive DESTINATION or /reject."
+                        };
+                        self.tell(
+                            Mark::Info,
+                            format!(
+                                "{} offers {name} — {}, {}.{answer}",
+                                self.subject(),
+                                progress::size(bytes),
+                                progress::file_count(files),
+                            ),
+                        );
+                        if let Some(forms) = &self.forms {
+                            forms.open(id);
+                            self.form = Some(id);
+                        }
                     } else {
-                        " Use /receive DESTINATION or /reject."
-                    };
-                    self.tell(
-                        Mark::Info,
-                        format!(
-                            "{} offers {name} — {}, {}.{answer}",
-                            self.subject(),
-                            progress::size(bytes),
-                            progress::file_count(files),
-                        ),
-                    );
-                    if let Some(forms) = &self.forms {
-                        forms.open(id);
-                        self.form = Some(id);
+                        self.settings.ui.chat(crate::app::ChatEvent::Offer(
+                            crate::app::ChatOffer {
+                                id,
+                                outgoing: false,
+                                name: name.clone(),
+                                bytes,
+                                files,
+                            },
+                        ));
                     }
                     self.incoming = Some(Incoming {
                         id,
                         name,
                         bytes,
+                        files,
                         requested: None,
                         download: None,
+                        confirm_task: None,
                         expires: None,
                         replacement: files::Replacement::Ask,
                         hidden: false,
@@ -1788,6 +2861,7 @@ impl Conversation<'_> {
                 offer.expires =
                     Instant::now() + Duration::from_secs_f64(self.options.transfer_timeout);
                 let ticket = offer.prepared.ticket(self.ep).to_string();
+                self.emit_offer_status(id, true, crate::app::ChatOfferStatus::Accepted);
                 self.send(Message::Ticket { id, ticket }).await;
             }
             Message::Ticket { id, ticket } => {
@@ -1809,16 +2883,30 @@ impl Conversation<'_> {
                         received: false,
                     })
                     .await;
-                    alert!(
-                        "File reception failed: {}",
-                        self.settings.redact(format!("{error:#}"))
-                    );
+                    let msg = safe_text(&self.settings.redact(format!("{error:#}")));
+                    if self.settings.ui.is_terminal() {
+                        alert!("File reception failed: {msg}");
+                    } else {
+                        self.emit_offer_status(id, false, crate::app::ChatOfferStatus::Failed(msg));
+                    }
                     return Ok(false);
+                }
+                let offer_bytes = self.incoming.as_ref().unwrap().bytes;
+                let mut dl_settings = self.settings.clone();
+                if let Some(ui) = self.transfer_ui(id, false) {
+                    dl_settings.ui = ui;
+                    self.emit_offer_status(
+                        id,
+                        false,
+                        crate::app::ChatOfferStatus::Transferring {
+                            done: 0,
+                            total: offer_bytes,
+                        },
+                    );
                 }
                 let offer = self.incoming.as_mut().unwrap();
                 let output = offer.requested.clone().unwrap();
                 let max_bytes = self.options.max_bytes.min(offer.bytes);
-                let settings = self.settings.clone();
                 let ep = self.ep.clone();
                 let tx = self.tx.clone();
                 let transfer_timeout = self.options.transfer_timeout;
@@ -1831,7 +2919,7 @@ impl Conversation<'_> {
                     let result = timeout_at(
                         expires,
                         files::receive_using(
-                            &settings,
+                            &dl_settings,
                             files::ReceiveTarget::Session(&ticket),
                             &output,
                             files::ReceiveOptions {
@@ -1865,20 +2953,32 @@ impl Conversation<'_> {
                     return Ok(false);
                 }
                 self.clear_outgoing().await;
-                self.tell(
-                    Mark::Alert,
-                    format!("{} rejected the file offer.", self.subject()),
-                );
+                if self.settings.ui.is_terminal() {
+                    self.tell(
+                        Mark::Alert,
+                        format!("{} rejected the file offer.", self.subject()),
+                    );
+                } else {
+                    self.emit_offer_status(id, true, crate::app::ChatOfferStatus::Refused);
+                }
             }
             Message::Withdraw { id } => {
                 if self.incoming.as_ref().is_some_and(|o| o.id == id) {
-                    if let Some(job) = self.incoming.take().unwrap().download {
+                    let offer = self.incoming.take().unwrap();
+                    if let Some(job) = offer.download {
                         job.abort();
                     }
-                    self.tell(
-                        Mark::Info,
-                        format!("{} withdrew the file offer.", self.subject()),
-                    );
+                    if let Some(task) = offer.confirm_task {
+                        task.abort();
+                    }
+                    if self.settings.ui.is_terminal() {
+                        self.tell(
+                            Mark::Info,
+                            format!("{} withdrew the file offer.", self.subject()),
+                        );
+                    } else {
+                        self.emit_offer_status(id, false, crate::app::ChatOfferStatus::Withdrawn);
+                    }
                 }
             }
             Message::Result { id, received } => {
@@ -1887,21 +2987,45 @@ impl Conversation<'_> {
                     .as_ref()
                     .is_some_and(|o| o.id == id && o.accepted)
                 {
+                    let (files, bytes) = {
+                        let offer = self.outgoing.as_ref().unwrap();
+                        (offer.prepared.files, offer.prepared.bytes)
+                    };
                     self.clear_outgoing().await;
                     if received {
-                        self.tell(
-                            Mark::Done,
-                            format!(
-                                "{} confirms: file received, BLAKE3 verified and published.",
-                                self.subject()
-                            ),
-                        );
-                    } else {
+                        if self.settings.ui.is_terminal() {
+                            self.tell(
+                                Mark::Done,
+                                format!(
+                                    "{} confirms: file received, BLAKE3 verified and published.",
+                                    self.subject()
+                                ),
+                            );
+                        } else {
+                            self.emit_offer_status(
+                                id,
+                                true,
+                                crate::app::ChatOfferStatus::Completed {
+                                    path: None,
+                                    files,
+                                    bytes,
+                                },
+                            );
+                        }
+                    } else if self.settings.ui.is_terminal() {
                         self.tell(
                             Mark::Alert,
                             format!(
                                 "{} could not receive the file; no successful publication was confirmed.",
                                 self.subject()
+                            ),
+                        );
+                    } else {
+                        self.emit_offer_status(
+                            id,
+                            true,
+                            crate::app::ChatOfferStatus::Failed(
+                                "The other machine could not save the files.".into(),
                             ),
                         );
                     }
@@ -1910,8 +3034,12 @@ impl Conversation<'_> {
             Message::Ping => {}
             Message::Hello { .. } => self.ignored("greeting"),
             Message::Quit => {
-                self.tell(Mark::Info, format!("{} left the chat.", self.subject()));
-                self.report_undelivered();
+                if self.settings.ui.is_terminal() {
+                    self.tell(Mark::Info, format!("{} left the chat.", self.subject()));
+                    self.report_undelivered();
+                } else {
+                    self.settings.ui.chat(crate::app::ChatEvent::PeerLeft);
+                }
                 return Ok(true);
             }
         }
@@ -2690,6 +3818,291 @@ fn decode_path(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        app::{ChatCommand, ChatEvent, ChatOfferStatus, Outcome, Step, Warning},
+        ui::{AppUi, Ui},
+    };
+    use iroh::{RelayMode, SecretKey, endpoint::presets};
+
+    /// Settings of a job of the desktop app on loopback, and its events.
+    fn app_settings() -> (
+        Settings,
+        Arc<AppUi>,
+        mpsc::UnboundedReceiver<crate::app::Event>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ui = AppUi::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let settings = Settings {
+            relay: None,
+            token: None,
+            timeout: Duration::from_secs(5),
+            relay_only: false,
+            direct_only: true,
+            no_hints: true,
+            ui: Ui::App(ui.clone()),
+        };
+        (settings, ui, rx)
+    }
+
+    async fn local_endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .clear_address_lookup()
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec(), iroh_blobs::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// The next chat event other than those of a transfer under way.
+    async fn next_chat(events: &mut mpsc::UnboundedReceiver<crate::app::Event>) -> ChatEvent {
+        loop {
+            let event = timeout(Duration::from_secs(10), events.recv())
+                .await
+                .expect("a chat event")
+                .expect("the job is running");
+            if let crate::app::Event::Chat(event) = event {
+                return event;
+            }
+        }
+    }
+
+    /// A text whose acknowledgement was lost with the connection is not sent
+    /// again, so the reconnection itself has to acknowledge it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reconnection_acknowledges_the_texts_the_peer_already_has() {
+        let (settings, _ui, mut events) = app_settings();
+        let (host, guest) = (local_endpoint().await, local_endpoint().await);
+        let connect = async |received| {
+            let conn = guest.connect(host.addr(), ALPN).await.unwrap();
+            let (send, recv, _) = handshake(&conn, true, received, settings.timeout)
+                .await
+                .unwrap();
+            (conn, send, recv)
+        };
+        let accept = async {
+            let conn = files::accept_receiver(&host, guest.id()).await.unwrap();
+            let (send, recv, received) =
+                handshake(&conn, false, 0, settings.timeout).await.unwrap();
+            Linked {
+                conn,
+                send,
+                recv,
+                received,
+            }
+        };
+        let (linked, (conn, _send, mut recv)) = tokio::join!(accept, connect(0));
+        let (commands, commands_rx) = mpsc::unbounded_channel();
+        let (host_ep, job_settings) = (host.clone(), settings.clone());
+        let job = tokio::spawn(async move {
+            let session = Session {
+                redial: None,
+                acceptor: Acceptor::Endpoint,
+                admission: "code".into(),
+                name: None,
+            };
+            conversation_app(
+                &host_ep,
+                linked,
+                session,
+                crate::app::ChatAdmission::Code,
+                &job_settings,
+                &app_chat_options(),
+                commands_rx,
+            )
+            .await
+        });
+        assert!(matches!(
+            next_chat(&mut events).await,
+            ChatEvent::Ready { .. }
+        ));
+        for text in ["one", "two", "three"] {
+            commands.send(ChatCommand::SendText(text.into())).unwrap();
+        }
+        for expected in 1..=3 {
+            let Message::Text { seq, .. } = read_frame(&mut recv).await.unwrap().unwrap() else {
+                panic!("expected a text");
+            };
+            assert_eq!(seq, expected);
+            assert!(matches!(
+                next_chat(&mut events).await,
+                ChatEvent::Message {
+                    incoming: false,
+                    ..
+                }
+            ));
+        }
+        conn.close(RECONNECTING.into(), b"reconnecting");
+        assert_eq!(next_chat(&mut events).await, ChatEvent::Reconnecting);
+        // The peer has the first two texts; their acknowledgements never came.
+        let (_conn, _send, mut recv) = connect(2).await;
+        assert_eq!(
+            next_chat(&mut events).await,
+            ChatEvent::MessageAcked { seq: 2 }
+        );
+        assert_eq!(
+            next_chat(&mut events).await,
+            ChatEvent::Reconnected { resent: 1 }
+        );
+        assert!(matches!(
+            read_frame(&mut recv).await.unwrap().unwrap(),
+            Message::Text { seq: 3, .. }
+        ));
+        commands.send(ChatCommand::Quit).unwrap();
+        let ended = timeout(Duration::from_secs(10), job).await.unwrap();
+        assert!(matches!(
+            ended.unwrap().unwrap(),
+            Outcome::ChatEnded {
+                peer_left: false,
+                ..
+            }
+        ));
+        guest.close().await;
+        host.close().await;
+    }
+
+    #[test]
+    fn no_transfer_progress_follows_the_final_status_of_an_offer() {
+        let (settings, _ui, mut events) = app_settings();
+        let ui = &settings.ui;
+        let transfers = Transfers::default();
+        let mut seen = || {
+            let mut seen = Vec::new();
+            while let Ok(crate::app::Event::Chat(ChatEvent::OfferStatus {
+                id,
+                outgoing,
+                status,
+            })) = events.try_recv()
+            {
+                seen.push((id, outgoing, status));
+            }
+            seen
+        };
+        let transferring = |done| ChatOfferStatus::Transferring { done, total: 9 };
+        transfers.progress(ui, 1, true, 1, 9);
+        assert!(seen().is_empty());
+        transfers.status(ui, 1, true, transferring(0));
+        transfers.status(ui, 1, false, transferring(0));
+        transfers.progress(ui, 1, true, 5, 9);
+        transfers.status(ui, 1, true, ChatOfferStatus::Cancelled);
+        transfers.progress(ui, 1, true, 9, 9);
+        // The offer with the same number in the other direction goes on.
+        transfers.progress(ui, 1, false, 4, 9);
+        assert_eq!(
+            seen(),
+            [
+                (1, true, transferring(0)),
+                (1, false, transferring(0)),
+                (1, true, transferring(5)),
+                (1, true, ChatOfferStatus::Cancelled),
+                (1, false, transferring(4)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreachable_sender_is_a_lost_connection_in_a_chat() {
+        let (settings, _ui, _events) = app_settings();
+        for error in [
+            anyhow::anyhow!("timed out").context(files::Unreachable),
+            anyhow::anyhow!("reset").context(files::Lost),
+        ] {
+            assert_eq!(
+                app_offer_error(&settings, &error),
+                "The connection was lost during the file transfer."
+            );
+        }
+    }
+
+    /// Admits a participant of a chat of the desktop app whose code is about to
+    /// expire, stops it once `stop` says so and returns its events.
+    async fn admit_with_expiring_code(
+        paired: bool,
+        stop: impl Fn(&crate::app::Event) -> bool,
+    ) -> (Vec<crate::app::Event>, anyhow::Error) {
+        let (settings, ui, mut events) = app_settings();
+        let (code_ep, rendezvous_ep) = (local_endpoint().await, local_endpoint().await);
+        let slot_ep = local_endpoint().await;
+        let rendezvous = pairing::Rendezvous::for_test(
+            rendezvous_ep,
+            tokio::time::Instant::now() + Duration::from_millis(200),
+        );
+        let peer = paired.then(|| {
+            let server = slot::Server::open("", Protocol::Chat, &[], false).unwrap();
+            (server, slot_ep.clone())
+        });
+        let options = pairing::Options::default();
+        let mut progress = Progress::with_ui("chat", false, settings.ui.clone());
+        let mut seen = Vec::new();
+        let mut admission = Box::pin(admit_app(
+            &settings,
+            &options,
+            Some((&code_ep, rendezvous)),
+            peer,
+            &mut progress,
+        ));
+        let error = loop {
+            tokio::select! {
+                result = &mut admission => match result {
+                    Ok(_) => panic!("nobody joined"),
+                    Err(error) => break error,
+                },
+                Some(event) = events.recv() => {
+                    if stop(&event) {
+                        ui.request_stop();
+                    }
+                    seen.push(event);
+                }
+                () = tokio::time::sleep(Duration::from_secs(10)) => panic!("no admission end"),
+            }
+        };
+        drop(admission);
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        for ep in [code_ep, slot_ep] {
+            ep.close().await;
+        }
+        (seen, error)
+    }
+
+    #[test]
+    fn an_expired_code_leaves_the_chat_open_to_paired_machines_only() {
+        crate::identity::tests::with_home(|_| {
+            crate::peers::PeerBook::update(|book| {
+                let machine = SecretKey::from_bytes(&[9; 32]).public();
+                let address = crate::identity::Address::from_parts(machine, [1; 10]);
+                book.add_pairing(address, "nas", None).map(drop)
+            })
+            .unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let ended = |event: &crate::app::Event| {
+                    matches!(
+                        event,
+                        crate::app::Event::Warning(Warning::CodeEnded { expired: true })
+                    )
+                };
+                let (seen, error) = admit_with_expiring_code(true, ended).await;
+                assert!(error.is::<crate::ui::Stopped>(), "{error:#}");
+                let warned = seen.iter().position(ended).expect("the code ended");
+                assert!(matches!(
+                    seen[warned + 1..],
+                    [crate::app::Event::Step(Step::WaitingForPeer)]
+                ));
+                // Without a paired machine, nobody else can join.
+                let (seen, error) = admit_with_expiring_code(false, |_| false).await;
+                assert!(error.is::<pairing::CodeExpired>(), "{error:#}");
+                assert!(!seen.iter().any(ended));
+            });
+        });
+    }
 
     #[tokio::test]
     async fn input_preserves_partial_lines_when_network_events_interrupt_it() {

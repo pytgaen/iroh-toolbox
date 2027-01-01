@@ -383,3 +383,287 @@ fn record(
     result["observed_routes"] = json!(progress.observed);
     result
 }
+
+/// Runs a paired-machines-only benchmark server (`--peers-only`) for the desktop app,
+/// serving one benchmark client at a time until stopped cooperatively.
+pub(crate) async fn serve_app(settings: &Settings) -> Result<()> {
+    const MAX_BYTES: u64 = 1 << 30;
+    const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
+    settings.ui.check_stopped()?;
+    settings.ui.step(crate::app::Step::Registering);
+    let serve = crate::slot::Serve {
+        slot: Some(""),
+        allow: &[],
+        port: None,
+        peers_only: true,
+    };
+    let (ep, server) = crate::slot::bind_server(
+        settings,
+        vec![BENCH_ALPN.to_vec()],
+        crate::slot::Protocol::Bench,
+        serve,
+    )
+    .await?;
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        return Err(crate::ui::Stopped.into());
+    }
+
+    loop {
+        if settings.ui.is_stopped() {
+            break;
+        }
+        settings.ui.step(crate::app::Step::WaitingForPeer);
+        let auth_server = server.clone();
+        let conn = tokio::select! {
+            () = settings.ui.stopped() => break,
+            res = network::accept_first(&ep, network::HANDSHAKE_DEADLINE, "bench", move |conn| {
+                let server = auth_server.clone();
+                async move {
+                    crate::slot::authenticate(
+                        server.as_deref(),
+                        &conn,
+                        network::HANDSHAKE_DEADLINE,
+                    )
+                    .await?;
+                    Ok(conn)
+                }
+            }) => match res {
+                Ok(conn) => conn,
+                Err(err) => {
+                    if settings.ui.is_stopped() {
+                        break;
+                    }
+                    ep.close().await;
+                    return Err(err);
+                }
+            }
+        };
+
+        let _busy = network::refuse_while_busy(&ep, server.clone());
+        settings.ui.step(crate::app::Step::Transferring);
+        let session = tokio::time::timeout(TRANSFER_TIMEOUT, async {
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            let mut header = [0; 9];
+            recv.read_exact(&mut header).await?;
+            let size = u64::from_be_bytes(header[..8].try_into().unwrap());
+            let code = header[8];
+            ensure!(
+                size > 0 && size <= MAX_BYTES && (1..=3).contains(&code),
+                "invalid benchmark request or size exceeds limit"
+            );
+            send.write_all(b"R").await?;
+            let mut sink_progress = Progress::new(false);
+            if code == 1 || code == 3 {
+                read_bytes(&mut recv, size, &mut sink_progress, &conn).await?;
+                send.write_all(b"A").await?;
+            }
+            if code == 2 || code == 3 {
+                expect(&mut recv, b'G').await?;
+                sink_progress.bytes = 0;
+                write_bytes(&mut send, size, &mut sink_progress, &conn).await?;
+                expect(&mut recv, b'D').await?;
+            }
+            ensure!(
+                recv.read_to_end(1).await?.is_empty(),
+                "unexpected benchmark data"
+            );
+            send.finish()?;
+            let _ = send.stopped().await;
+            Ok::<_, anyhow::Error>(())
+        });
+        tokio::select! {
+            () = settings.ui.stopped() => break,
+            _ = session => {}
+        }
+    }
+
+    ep.close().await;
+    Ok(())
+}
+
+/// Runs a throughput benchmark against a paired machine (`peer:NAME`) for the desktop app,
+/// emitting throttled progress updates and returning structured upload/download results.
+pub(crate) async fn connect_app(
+    settings: &Settings,
+    peer: &str,
+    direction: crate::app::BenchDirection,
+    size: u64,
+) -> Result<Vec<crate::app::BenchResult>> {
+    const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
+    settings.ui.check_stopped()?;
+    crate::identity::check_slot_name(peer)?;
+    let size = size.clamp(1024 * 1024, 256 * 1024 * 1024);
+    let target = format!("peer:{peer}");
+    let destination = crate::target::Destination::parse(&target, &[]).await?;
+    let remote = destination.target.remote(
+        "bench connect",
+        crate::slot::Protocol::Bench,
+        &destination.addrs,
+        settings,
+    )?;
+    settings.ui.step(crate::app::Step::Registering);
+    let ep = crate::target::bind_client(settings, &destination.target).await?;
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        return Err(crate::ui::Stopped.into());
+    }
+
+    let result = async {
+        settings.ui.step(crate::app::Step::Connecting);
+        let conn = tokio::select! {
+            res = crate::slot::connect(&ep, &remote, crate::slot::Protocol::Bench, settings) => res?,
+            () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+        };
+        settings.ui.step(crate::app::Step::Transferring);
+        let run = tokio::time::timeout(TRANSFER_TIMEOUT, async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            let code = match direction {
+                crate::app::BenchDirection::Upload => 1,
+                crate::app::BenchDirection::Download => 2,
+                crate::app::BenchDirection::Both => 3,
+            };
+            send.write_all(&size.to_be_bytes()).await?;
+            send.write_all(&[code]).await?;
+            expect(&mut recv, b'R').await?;
+
+            let mut results = Vec::new();
+            if code == 1 || code == 3 {
+                let start = Instant::now();
+                app_write_bytes(
+                    &mut send,
+                    size,
+                    &conn,
+                    settings,
+                    crate::app::BenchDirection::Upload,
+                    start,
+                )
+                .await?;
+                expect(&mut recv, b'A').await?;
+                let seconds = start.elapsed().as_secs_f64();
+                let (route, carrier) = network::path_route_and_carrier(&conn);
+                results.push(crate::app::BenchResult {
+                    direction: crate::app::BenchDirection::Upload,
+                    bytes: size,
+                    seconds,
+                    mbps: size as f64 * 8.0 / seconds.max(1e-9) / 1e6,
+                    route,
+                    carrier,
+                });
+            }
+            if code == 2 || code == 3 {
+                let start = Instant::now();
+                send.write_all(b"G").await?;
+                app_read_bytes(
+                    &mut recv,
+                    size,
+                    &conn,
+                    settings,
+                    crate::app::BenchDirection::Download,
+                    start,
+                )
+                .await?;
+                let seconds = start.elapsed().as_secs_f64();
+                let (route, carrier) = network::path_route_and_carrier(&conn);
+                results.push(crate::app::BenchResult {
+                    direction: crate::app::BenchDirection::Download,
+                    bytes: size,
+                    seconds,
+                    mbps: size as f64 * 8.0 / seconds.max(1e-9) / 1e6,
+                    route,
+                    carrier,
+                });
+                send.write_all(b"D").await?;
+            }
+            send.finish()?;
+            ensure!(
+                recv.read_to_end(1).await?.is_empty(),
+                "unexpected benchmark response"
+            );
+            Ok::<_, anyhow::Error>(results)
+        });
+        tokio::select! {
+            () = settings.ui.stopped() => Err(crate::ui::Stopped.into()),
+            res = run => res
+                .context("benchmark transfer timed out")?
+                .map_err(|error| network::explain_busy(&conn, error)),
+        }
+    }
+    .await;
+    ep.close().await;
+    result
+}
+
+async fn app_write_bytes(
+    send: &mut SendStream,
+    size: u64,
+    conn: &Connection,
+    settings: &Settings,
+    direction: crate::app::BenchDirection,
+    started: Instant,
+) -> Result<()> {
+    let block = vec![b'x'; 262144];
+    let mut done = 0u64;
+    let mut last_emit = Instant::now();
+    while done < size {
+        let count = (size - done).min(block.len() as u64) as usize;
+        tokio::select! {
+            () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+            res = send.write_all(&block[..count]) => res?,
+        }
+        done += count as u64;
+        if done == size || last_emit.elapsed() >= Duration::from_millis(100) {
+            last_emit = Instant::now();
+            let elapsed = started.elapsed().as_secs_f64().max(1e-9);
+            let (route, _) = network::path_route_and_carrier(conn);
+            settings
+                .ui
+                .diagnostic(crate::app::DiagnosticEvent::BenchPhase {
+                    direction,
+                    done,
+                    total: size,
+                    mbps: done as f64 * 8.0 / elapsed / 1e6,
+                    route,
+                });
+        }
+    }
+    Ok(())
+}
+
+async fn app_read_bytes(
+    recv: &mut RecvStream,
+    size: u64,
+    conn: &Connection,
+    settings: &Settings,
+    direction: crate::app::BenchDirection,
+    started: Instant,
+) -> Result<()> {
+    let mut block = vec![0u8; 262144];
+    let mut done = 0u64;
+    let mut last_emit = Instant::now();
+    while done < size {
+        let count = (size - done).min(block.len() as u64) as usize;
+        let read = tokio::select! {
+            () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+            res = recv.read(&mut block[..count]) => res?.context("truncated benchmark stream")?,
+        };
+        done += read as u64;
+        if done == size || last_emit.elapsed() >= Duration::from_millis(100) {
+            last_emit = Instant::now();
+            let elapsed = started.elapsed().as_secs_f64().max(1e-9);
+            let (route, _) = network::path_route_and_carrier(conn);
+            settings
+                .ui
+                .diagnostic(crate::app::DiagnosticEvent::BenchPhase {
+                    direction,
+                    done,
+                    total: size,
+                    mbps: done as f64 * 8.0 / elapsed / 1e6,
+                    route,
+                });
+        }
+    }
+    Ok(())
+}

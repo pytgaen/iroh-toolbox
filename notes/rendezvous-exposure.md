@@ -53,7 +53,7 @@ seconds. The test then lists the `Connection::paths()` of both sides.
 Command:
 
 ```console
-IROH_TEST_RELAY_BINARY=…/iroh-relay cargo test --locked --bin iroh-toolbox \
+IROH_TEST_RELAY_BINARY=…/iroh-relay cargo test --locked --lib \
   rendezvous_exposes -- --ignored --nocapture
 ```
 

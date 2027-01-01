@@ -38,12 +38,16 @@ linked under `.claude/skills/` for Claude Code:
 
 Development changes belong in `notes/changelog-X.Y.Z.md`, never in
 `CHANGELOG.md`. A stable release is a dedicated `chore(release): X.Y.Z` commit
-on `main`, limited to `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` and deletion of
-the consumed draft. Work reaches `main` through squash-merged PRs.
+on `main`, limited to `Cargo.toml`, `Cargo.lock`, `gui/Cargo.toml`,
+`gui/Cargo.lock`, `CHANGELOG.md` and deletion of the consumed draft. Work
+reaches `main` through squash-merged PRs.
 
 ## Verification
 
 - Rust or build changes: focused checks, then `mise run lint` and `mise run test`.
+  These cover the command line only: after a change in `gui/`, `src/`, either
+  lock file or `build_win_icon.rs`, also run `mise run gui:lint` and
+  `mise run gui:test`.
 - Documentation changes: verify affected examples and `mise run docs:build`.
 - Release-script changes: `python -m unittest discover -s tests -p test_release_scripts.py`.
 - Skill changes: validate their frontmatter.

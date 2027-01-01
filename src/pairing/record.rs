@@ -8,10 +8,11 @@ use tokio::time::Instant;
 
 use super::{
     Pending,
-    frame::{Body, Frame, PeerRecord, Reason},
+    frame::{Body, Frame, NameDeclined, PeerRecord, Reason},
     handshake::{Purpose, Role, Session, Terms, check_tag, tag},
 };
 use crate::{
+    app::PeerNameIssue,
     identity::{Address, check_slot_name, short_key},
     peers::{BookGuard, Peer, PeerBook},
 };
@@ -142,10 +143,16 @@ pub struct Outcome {
     pub confirmed: bool,
 }
 
+/// Why a candidate local name for the paired machine cannot be used.
+pub struct NameProblem {
+    pub issue: PeerNameIssue,
+    pub message: String,
+}
+
 /// Takes the book lock; may wait for another writer.
 pub type Lock = Box<dyn FnOnce() -> Pending<Result<Box<dyn Held>>> + Send>;
 /// Shows why a name cannot be used and returns another one; `None` cancels.
-pub type AskName = Box<dyn FnMut(String) -> Pending<Result<Option<String>>> + Send>;
+pub type AskName = Box<dyn FnMut(NameProblem) -> Pending<Result<Option<String>>> + Send>;
 
 /// Local decisions of one pairing. Prompts are injectable like [`Confirm`] so
 /// that tests can drive both machines.
@@ -185,25 +192,44 @@ async fn settle(
         .or_else(|| existing.as_ref().map(|peer| peer.name.clone()))
         .unwrap_or(announced.clone());
     loop {
-        let message = if let Err(problem) = check_slot_name(&name) {
-            format!("{problem}.")
+        let problem = if let Err(problem) = check_slot_name(&name) {
+            let issue = if matches!(name.as_str(), "all" | "none") {
+                PeerNameIssue::Reserved { name: name.clone() }
+            } else {
+                PeerNameIssue::Invalid { name: name.clone() }
+            };
+            NameProblem {
+                issue,
+                message: format!("{problem}."),
+            }
         } else if let Some(owner) = holder(held.book(), &address.machine, &name) {
-            format!(
-                "The name \"{name}\" is used by machine {}. If that machine rotated its identity, remove the old entry first with `iroh-toolbox peers rm {name}`.",
-                short_key(&owner.machine())
-            )
+            let machine = short_key(&owner.machine());
+            NameProblem {
+                issue: PeerNameIssue::Taken {
+                    name: name.clone(),
+                    machine: machine.clone(),
+                },
+                message: format!(
+                    "The name \"{name}\" is used by machine {machine}. If that machine rotated its identity, remove the old entry first with `iroh-toolbox peers rm {name}`."
+                ),
+            }
         } else {
             break;
         };
         session.channel.check_open()?;
-        match ask_name(message)
+        // A stopped machine closes the connection; it did not refuse the name.
+        match ask_name(problem)
             .await?
             .map(|answer| answer.trim().to_owned())
         {
             Some(answer) if !answer.is_empty() => name = answer,
             _ => {
                 session.channel.abort(Reason::NameTaken).await;
-                bail!("name taken; retry with --name ALIAS");
+                return Err(NameDeclined {
+                    here: true,
+                    message: "name taken; retry with --name ALIAS",
+                }
+                .into());
             }
         }
     }

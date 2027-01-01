@@ -2,6 +2,8 @@ name: CI
 
 # Every pull request runs this, so that the ruleset of main can require it.
 # A new push cancels the previous run of the same pull request.
+# The experimental desktop app has its own workflow, gui.yml: its failure must
+# not block a command-line release.
 on:
   pull_request:
     branches: [main]
@@ -116,12 +118,16 @@ jobs:
         if: runner.os == 'Linux'
         env:
           IROH_TEST_RELAY_BINARY: ${{ runner.temp }}/iroh-test-relay/bin/iroh-relay
-        run: cargo test --locked --bin iroh-toolbox -- --ignored --exact --nocapture pairing::session::tests::rendezvous_exposes_no_direct_address_to_a_stranger pairing::session::tests::joiner_exposes_no_direct_address_to_a_squatter
+        run: cargo test --locked --lib -- --ignored --exact --nocapture pairing::session::tests::rendezvous_exposes_no_direct_address_to_a_stranger pairing::session::tests::joiner_exposes_no_direct_address_to_a_squatter
       - name: Verify machine slots through the local relay (required)
         env:
           IROH_TEST_RELAY_BINARY: ${{ runner.temp }}/iroh-test-relay/bin/iroh-relay${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           cargo test --locked --test native_cli slots:: -- --ignored --test-threads=1 --nocapture
+      - name: Verify the application interface through the local relay (required)
+        env:
+          IROH_TEST_RELAY_BINARY: ${{ runner.temp }}/iroh-test-relay/bin/iroh-relay${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: cargo test --locked --test app_api -- --ignored --test-threads=1 --nocapture
 
   msrv:
     # Stable name: the main branch ruleset requires this check by name.

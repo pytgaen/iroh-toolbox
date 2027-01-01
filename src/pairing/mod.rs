@@ -14,7 +14,7 @@
 //!   number (no terminal, peer book or endpoint binding).
 //! - `record`: machine records, signatures and the peer book logic.
 //! - `session`: rendezvous, terminal interaction and the commands.
-use std::{io::IsTerminal, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use tokio::time::Instant;
@@ -29,10 +29,18 @@ mod record;
 mod session;
 
 pub use code::{MIN_WORDS, check_code, normalize_code};
-pub use record::Local;
+pub(crate) use diagnostics::NoAnswer;
+pub(crate) use frame::{
+    Interrupted, Mismatch, NameDeclined, NumberCancelled, NumberRefused, NumberSkipped, PeerClosed,
+    WrongCode,
+};
+pub use record::{Local, Outcome};
+pub(crate) use session::CodeExpired;
+#[cfg(test)]
+pub(crate) use session::confirm_for_test as session_confirm_for_test;
 pub use session::{
-    Rendezvous, Setup, Side, open, pair_chat, pair_host, pair_join, prepare_join, read_answer,
-    receive_ticket, send_ticket,
+    Joiner, Rendezvous, Setup, Side, open, pair_chat, pair_host, pair_join, prepare_join,
+    read_answer, receive_ticket, send_ticket,
 };
 
 const ALPN: &[u8] = b"iroh-toolbox/pairing/1";
@@ -70,7 +78,7 @@ impl Options {
         );
         if self.verify() && !resuming {
             ensure!(
-                std::io::stdin().is_terminal(),
+                settings.ui.can_prompt(),
                 "the confirmation number needs an interactive terminal; pass --no-verify on both machines to skip it (whoever uses the code first is then served)"
             );
         }

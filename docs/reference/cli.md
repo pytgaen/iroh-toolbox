@@ -17,20 +17,20 @@ Transfer files, chat, stream data and reach remote TCP services; diagnose connec
 Usage: iroh-toolbox [OPTIONS] <COMMAND>
 
 Commands:
-  send         Send a file or directory: print a one-use code, or push it to a paired machine's inbox
-  receive      Receive files with the code printed by `send`, or as an inbox for paired machines; verify BLAKE3 integrity
-  chat         Open a private two-person chat with /send and /receive: `chat serve` opens it, `chat connect` joins
-  pipe         Connect stdin/stdout to a peer
-  tunnel       Forward TCP services, or serve a folder over HTTP, through iroh
-  relay        Verify registration with a public relay or the selected custom relay
-  ping         Measure round trips between peers
-  bench        Measure application throughput
-  ticket       Inspect endpoint or blob tickets offline
-  pair         Pair with another machine once, with a one-use code: no code creates one, code:WORDS joins
-  id           Show this machine's name, short key, protection and paired machines; rename, rotate or protect it
-  peers        List and manage the machines paired with this one
-  completions  Print the script that completes commands, options, paths and paired machines in a shell
-  help         Print this message or the help of the given subcommand(s)
+  send     Send a file or directory: print a one-use code, or push it to a paired machine's inbox
+  receive  Receive files with the code printed by `send`, or as an inbox for paired machines; verify BLAKE3 integrity
+  chat     Open a private two-person chat with /send and /receive: `chat serve` opens it, `chat connect` joins
+  pipe     Connect stdin/stdout to a peer
+  tunnel   Forward TCP services, or serve a folder over HTTP, through iroh
+  relay    Verify registration with a public relay or the selected custom relay
+  ping     Measure round trips between peers
+  bench    Measure application throughput
+  ticket   Inspect endpoint or blob tickets offline
+  pair     Pair with another machine once, with a one-use code: no code creates one, code:WORDS joins
+  id       Show this machine's name, short key, protection and paired machines; rename, rotate or protect it
+  peers    List and manage the machines paired with this one
+  setup    Set up shell completion
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -808,15 +808,39 @@ Global options:
   -v, --verbose...         More detail on stderr: -v every step and connection diagnostics, -vv raw periodic counters
 ```
 
-## completions
+## setup
+
+```text
+Set up shell completion
+
+Usage: iroh-toolbox setup [OPTIONS] <COMMAND>
+
+Commands:
+  completion  Print the script that completes commands, options, paths and paired machines in a shell
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+
+Global options:
+      --config <CONFIG>    TOML configuration file (or IROH_TOOLBOX_CONFIG)
+      --relay <RELAY>      Use only this relay instead of iroh's public relays (or IROH_TOOLBOX_RELAY)
+      --timeout <TIMEOUT>  Connection timeout in seconds (default: 15)
+      --relay-only         Disable direct UDP transports; use relays exclusively (public by default)
+      --direct-only        Disable iroh relays; require reachable direct addresses in the ticket
+      --no-hints           Hide copyable remote commands on stderr; ticket/data outputs are unchanged
+  -v, --verbose...         More detail on stderr: -v every step and connection diagnostics, -vv raw periodic counters
+```
+
+## setup completion
 
 ```text
 Print the script that completes commands, options, paths and paired machines in a shell
 
-Usage: iroh-toolbox completions [OPTIONS] <SHELL>
+Usage: iroh-toolbox setup completion [OPTIONS] <SHELL>
 
 Arguments:
-  <SHELL>  Shell whose profile loads the script; for Bash: source <(iroh-toolbox completions bash) [possible values: bash, zsh, fish, powershell]
+  <SHELL>  Shell whose profile loads the script (Bash example: source <(iroh-toolbox setup completion bash)) [possible values: bash, zsh, fish, powershell]
 
 Options:
   -h, --help  Print help

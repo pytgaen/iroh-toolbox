@@ -60,11 +60,14 @@ The highest applicable bump wins. Moving to 1.0 is a product decision.
 
 1. Update the target draft with the user-visible changes; leave `CHANGELOG.md`
    untouched.
-2. Run `mise run outdated`, `mise run lint`, `mise run test` and
-   `mise run lint:msrv`, then `mise run docs:build` when docs change.
-3. Run the relay, pairing, slot and terminal scenarios (`mise run test:relay`,
-   `test:pairing`, `test:slots`, `test:pty`), then build a development archive
-   and run its extracted smoke checks, as listed in the prerelease skill.
+2. Run `mise run outdated`, `mise run lint`, `mise run test`,
+   `mise run lint:msrv`, `mise run gui:lint` and `mise run gui:test`, then
+   `mise run docs:build` when docs change.
+3. Run the relay, pairing, slot, application interface and terminal scenarios
+   (`mise run test:relay`, `test:pairing`, `test:slots`, `test:app`,
+   `test:pty`), then build development archives of the command line and the
+   desktop app and run their extracted smoke checks, as listed in the
+   prerelease skill.
 4. Review the diff and commit, signing when configured.
 5. Push the branch and open the PR. CI starts by itself when the PR opens and
    on each later push, which cancels the previous run. The maintainer merges
@@ -88,17 +91,20 @@ through its own PR, and the tag is created afterwards on the squash commit.
 1. Start from a clean, up-to-date `main` (`git pull --ff-only`) after the work
    PR is merged, and create a `release/X.Y.Z` branch.
 2. Select the version from the semantic delta and locate its draft.
-3. Run `mise run outdated` again. Set `Cargo.toml` to `X.Y.Z`, regenerate
-   `Cargo.lock` with `mise exec -- cargo build`, and run
-   `mise exec -- cargo test --locked --all-features --bin iroh-toolbox`.
+3. Run `mise run outdated` again. Set `Cargo.toml` and `gui/Cargo.toml` to
+   `X.Y.Z`, regenerate `Cargo.lock` with `mise exec -- cargo build` and
+   `gui/Cargo.lock` with `mise exec -- cargo check --manifest-path gui/Cargo.toml`,
+   and run `mise exec -- cargo test --locked --all-features --lib` plus
+   `mise run gui:test`.
 4. Date the draft and finalize its text. Insert the section before the first
    published version in `CHANGELOG.md`, leaving older sections unchanged. For
    the first release, replace the no-release notice.
 5. Delete the consumed `notes/changelog-X.Y.Z.md`. Validate with
    `python scripts/release-notes.py vX.Y.Z`: without `--draft`, it reads only the
    public changelog, requires a real date and matches the manifest version.
-6. Stage only `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` and the draft deletion.
-   Check `git diff --cached --name-status` and `git diff --cached --check`.
+6. Stage only `Cargo.toml`, `Cargo.lock`, `gui/Cargo.toml`, `gui/Cargo.lock`,
+   `CHANGELOG.md` and the draft deletion. Check `git diff --cached --name-status`
+   and `git diff --cached --check`.
 7. Commit with the subject `chore(release): X.Y.Z`, signing when configured.
 8. Push the branch and open the PR titled `chore(release): X.Y.Z`, which starts
    CI. The maintainer squash-merges it only once every check is green: a pushed
@@ -110,8 +116,11 @@ through its own PR, and the tag is created afterwards on the squash commit.
    `scripts/verify-release-tag.sh vX.Y.Z`, then push only that tag with
    `git push origin vX.Y.Z`. Avoid `git push --tags`, `--all` and `--mirror`,
    which would also publish local branches and tags.
-10. The release workflow verifies the tag, runs the full CI, then waits for the
-    maintainer's approval of the `release` environment before publishing.
+10. The release workflow verifies the tag, runs the full CI and the desktop app
+    workflow, then waits for the maintainer's approval of the `release`
+    environment before publishing. If a desktop app job failed, approving
+    publishes the command line without the failed archives; to retry instead,
+    reject the approval and re-run the failed jobs.
 
 For `0.1.0`, the Cargo files already carry the version, so the release commit
 contains only `CHANGELOG.md` and the deletion of `notes/changelog-0.1.0.md`.
@@ -124,6 +133,15 @@ or edit the public changelog.
 
 Release candidates (`vX.Y.Z-rc.N`) are not published: there is no prerelease
 workflow, and the release validator rejects candidate tags.
+
+The desktop app is experimental and never blocks a command-line release. Its
+jobs live in `.github/workflows/gui.yml`, apart from `ci.yml`: a failure stays
+red on the pull request and in the release run, but publication requires only
+`ci.yml`. `scripts/collect-release.py` then publishes, lists in the manifest and
+attests the desktop app archives that exist and match their checksum, and warns
+in the run and in the release notes about the others. The command-line archives
+stay required. Published releases are immutable: a missing desktop app archive
+waits for the next version.
 
 A stable tag runs the complete reusable CI before publication: all platform
 checks, code-pairing scenarios, archives with license and notice, checksums and
@@ -145,7 +163,9 @@ These settings carry the release guarantees; change them only deliberately.
   ticking the bypass option when merging. CI runs on every pull request and
   satisfies these checks, so an ordinary merge needs no bypass; a manually
   dispatched run does not count toward them. Renaming one of these CI jobs
-  requires updating the ruleset.
+  requires updating the ruleset. The desktop app checks (`Read GUI versions`,
+  `GUI Lint`, `GUI Test`, `Build GUI`) are deliberately not required: read them
+  before merging.
 - **`release-tags-create` ruleset**: only a repository admin can create `v*`
   tags.
 - **`release-tags-immutable` ruleset**: nobody can move or delete a `v*` tag.

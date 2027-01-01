@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     path::{Path, PathBuf},
     time::Duration,
@@ -15,7 +16,7 @@ use iroh_blobs::{
         remote::GetProgressItem,
     },
     format::collection::Collection,
-    get::request::get_hash_seq_and_sizes,
+    get::request::{get_hash_seq_and_sizes, get_verified_size},
     protocol::{ChunkRanges, GetRequest},
     provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode},
     store::fs::FsStore,
@@ -26,10 +27,12 @@ use n0_future::StreamExt;
 use crate::publication::{self, Publication};
 pub use crate::publication::{ConfirmationChannel, Replacement};
 use crate::{
+    app::Step,
     config::Settings,
     identity, network, pairing,
     partial::Partial,
     progress::{self, Progress},
+    ui::Stopped,
 };
 
 const METADATA_LIMIT: u64 = 32 * 1024 * 1024;
@@ -160,6 +163,7 @@ async fn import(
     let mut total = 0u64;
     let mut collection = Collection::default();
     for (name, path) in files {
+        progress.ui().check_stopped()?;
         let mut size = std::fs::metadata(&path)?.len();
         progress.phase("preparing: copying file to temporary store", Some(size));
         let mut stream = store
@@ -172,7 +176,13 @@ async fn import(
             .stream()
             .await;
         let mut tag = None;
-        while let Some(item) = progress.wait(stream.next()).await {
+        loop {
+            let ui = progress.ui().clone();
+            let item = tokio::select! {
+                item = progress.wait(stream.next()) => item,
+                () = ui.stopped() => return Err(Stopped.into()),
+            };
+            let Some(item) = item else { break };
             match item {
                 AddProgressItem::CopyProgress(bytes) | AddProgressItem::OutboardProgress(bytes) => {
                     progress.update(bytes)
@@ -219,14 +229,30 @@ impl PreparedSend {
     pub async fn with_progress(path: &Path, progress: &mut Progress) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let store = FsStore::load(directory.path().join("store")).await?;
-        let (root, tags, bytes) = import(path, store.as_ref(), progress).await?;
-        let name = path
-            .canonicalize()?
-            .file_name()
-            .context("missing source name")?
-            .to_str()
-            .context("file names must be UTF-8")?
-            .to_owned();
+        let (root, tags, bytes) = match import(path, store.as_ref(), progress).await {
+            Ok(values) => values,
+            Err(error) => {
+                let _ = store.shutdown().await;
+                return Err(error);
+            }
+        };
+        let name = match path
+            .canonicalize()
+            .map_err(anyhow::Error::from)
+            .and_then(|canonical| {
+                canonical
+                    .file_name()
+                    .context("missing source name")?
+                    .to_str()
+                    .context("file names must be UTF-8")
+                    .map(str::to_owned)
+            }) {
+            Ok(name) => name,
+            Err(error) => {
+                let _ = store.shutdown().await;
+                return Err(error);
+            }
+        };
         Ok(Self {
             files: tags.len(),
             store,
@@ -248,6 +274,13 @@ impl PreparedSend {
     }
 }
 
+/// Summary of a completed code send.
+pub(crate) struct Sent {
+    pub name: String,
+    pub files: usize,
+    pub bytes: u64,
+}
+
 /// Sends `path` to the one machine that uses the code opened here.
 pub async fn send(
     settings: &Settings,
@@ -257,42 +290,87 @@ pub async fn send(
     words: usize,
     options: &pairing::Options,
 ) -> Result<()> {
+    send_returning(
+        settings,
+        path,
+        transfer_timeout,
+        no_progress,
+        words,
+        options,
+    )
+    .await
+    .map(drop)
+}
+
+/// Like [`send`], returning what was sent for callers that render their own summary.
+pub(crate) async fn send_returning(
+    settings: &Settings,
+    path: &Path,
+    transfer_timeout: f64,
+    no_progress: bool,
+    words: usize,
+    options: &pairing::Options,
+) -> Result<Sent> {
     options.validate(settings)?;
-    let mut progress = Progress::new("send", !no_progress);
+    settings.ui.check_stopped()?;
+    let mut progress = Progress::with_ui("send", !no_progress, settings.ui.clone());
+    progress.app_step(Step::Preparing);
     progress.phase("preparing files (scanning)", None);
     let temp = tempfile::tempdir()?;
     let store = FsStore::load(temp.path().join("store")).await?;
-    let (root, tags, total) = import(path, store.as_ref(), &mut progress).await?;
+    let imported = import(path, store.as_ref(), &mut progress).await;
+    let (root, tags, total) = match imported {
+        Ok(values) => values,
+        Err(error) => {
+            let _ = store.shutdown().await;
+            return Err(error);
+        }
+    };
     let name = path.canonicalize()?.file_name().map_or_else(
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    let sending = match tags.len() {
+    let files_count = tags.len();
+    let sending = match files_count {
         1 => format!("sending {name}"),
         files => format!("sending {name} ({files} files)"),
     };
+    progress.app_step(Step::Registering);
     progress.phase("registering endpoint", None);
     let alpns = vec![iroh_blobs::ALPN.to_vec()];
     // Register the code's rendezvous endpoint at the same time.
-    let (ep, rendezvous) = progress
-        .wait(async {
-            tokio::try_join!(
-                network::bind(settings, alpns),
-                pairing::open(settings, options, words)
-            )
-        })
-        .await?;
+    let registered = progress
+        .wait(both(
+            Box::pin(network::bind(settings, alpns)),
+            Box::pin(pairing::open(settings, options, words)),
+            async |ep: iroh::Endpoint| ep.close().await,
+            async |rendezvous: pairing::Rendezvous| rendezvous.close().await,
+        ))
+        .await;
+    let (ep, rendezvous) = match registered {
+        Ok(registered) => registered,
+        Err(error) => {
+            let _ = store.shutdown().await;
+            return Err(error);
+        }
+    };
     let result = async {
         let ticket = BlobTicket::new(ep.addr(), root.hash(), BlobFormat::HashSeq);
         let receiver =
             pairing::send_ticket(settings, options, rendezvous, &ticket, &mut progress).await?;
+        progress.app_step(Step::Connecting);
         progress.phase("paired; waiting for the receiver's iroh connection", None);
         let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(transfer_timeout);
-        let conn = tokio::time::timeout_at(deadline, progress.wait(accept_receiver(&ep, receiver))).await
-            .context("file transfer timed out waiting for paired receiver; retry with a new code")??;
+        let conn = tokio::select! {
+            result = tokio::time::timeout_at(deadline, progress.wait(accept_receiver(&ep, receiver))) => {
+                result.context(TransferTimedOut("file transfer timed out waiting for paired receiver; retry with a new code".into()))??
+            }
+            () = settings.ui.stopped() => return Err(Stopped.into()),
+        };
         // Served bytes include metadata and repeated requests; the percentage is capped.
+        progress.app_step(Step::Transferring);
         progress.step(sending, Some(total));
-        tokio::time::timeout_at(deadline, async {
+        let served_result = tokio::time::timeout_at(deadline, async {
             let mut served = 0;
             let mut conn = conn;
             loop {
@@ -300,19 +378,34 @@ pub async fn send(
                 // its previous connection died: accept it meanwhile. Only the
                 // paired identity is ever accepted.
                 let event = tokio::select! {
-                    result = serve_counting(&store, conn.clone(), &mut progress, &mut served) => Ok(result),
-                    newer = accept_receiver(&ep, receiver) => Err(newer),
+                    result = serve_counting(&store, conn.clone(), &mut progress, &mut served) => Ok(Ok(result)),
+                    newer = accept_receiver(&ep, receiver) => Ok(Err(newer)),
+                    () = settings.ui.stopped() => Err(Stopped),
                 };
                 conn = match event {
-                    Ok(result) => {
+                    Err(stopped) => {
+                        conn.close(SENDER_STOPPED.0.into(), SENDER_STOPPED.1);
+                        return Err(stopped.into());
+                    }
+                    Ok(Ok(result)) => {
                         result?;
                         if finished(&conn, served, total) {
+                            // The terminal leaves the receiver to explain itself.
+                            if !settings.ui.is_terminal() && aborted(&conn) {
+                                return Err(NotReceived.into());
+                            }
                             return Ok::<_, anyhow::Error>(());
                         }
                         note!("connection to the receiver lost; waiting for it to resume");
-                        accept_receiver(&ep, receiver).await?
+                        progress.app_step(Step::Reconnecting);
+                        let reconnected = tokio::select! {
+                            reconnected = accept_receiver(&ep, receiver) => reconnected?,
+                            () = settings.ui.stopped() => return Err(Stopped.into()),
+                        };
+                        progress.app_step(Step::Transferring);
+                        reconnected
                     }
-                    Err(newer) => {
+                    Ok(Err(newer)) => {
                         let newer = newer?;
                         conn.close(0u32.into(), b"replaced by a newer connection");
                         newer
@@ -321,16 +414,71 @@ pub async fn send(
                 note!("receiver reconnected; resuming");
             }
         })
-        .await
-        .context("file transfer timed out; check the receiver and retry with a new code; increase --transfer-timeout for large transfers")??;
+        .await;
+        served_result.context(TransferTimedOut(
+            "file transfer timed out; check the receiver and retry with a new code; increase --transfer-timeout for large transfers".into(),
+        ))??;
         progress.finish();
-        note!("transfer finished; the receiver verifies integrity");
-        Ok(())
+        if settings.ui.is_terminal() {
+            note!("transfer finished; the receiver verifies integrity");
+        }
+        Ok(Sent {
+            name,
+            files: files_count,
+            bytes: total,
+        })
     }
     .await;
     ep.close().await;
     store.shutdown().await?;
     result
+}
+
+/// How long a failed registration waits for the other one to end cleanly.
+const LEFTOVER_GRACE: Duration = Duration::from_secs(1);
+
+/// Runs two registrations together. A failure does not wait for the time limit
+/// of the other one, which gets [`LEFTOVER_GRACE`] to end and be closed, then is
+/// dropped.
+/// Both are boxed by the callers: registrations are too large for their stacks.
+async fn both<A, B>(
+    mut first: impl Future<Output = Result<A>> + Unpin,
+    mut second: impl Future<Output = Result<B>> + Unpin,
+    close_first: impl AsyncFnOnce(A),
+    close_second: impl AsyncFnOnce(B),
+) -> Result<(A, B)> {
+    tokio::select! {
+        opened = &mut first => match opened {
+            Ok(a) => match second.await {
+                Ok(b) => Ok((a, b)),
+                Err(error) => {
+                    close_first(a).await;
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                if let Ok(Ok(b)) = tokio::time::timeout(LEFTOVER_GRACE, second).await {
+                    close_second(b).await;
+                }
+                Err(error)
+            }
+        },
+        opened = &mut second => match opened {
+            Ok(b) => match first.await {
+                Ok(a) => Ok((a, b)),
+                Err(error) => {
+                    close_second(b).await;
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                if let Ok(Ok(a)) = tokio::time::timeout(LEFTOVER_GRACE, first).await {
+                    close_first(a).await;
+                }
+                Err(error)
+            }
+        },
+    }
 }
 
 /// Accepts connections until the expected identity connects; others are closed.
@@ -362,6 +510,46 @@ pub(crate) async fn accept_receiver(
 pub(crate) const PUBLISHED: (u32, &[u8]) = (0, b"BLAKE3 verified and published");
 /// Close of a reception that stopped for good (declined, refused, limits).
 pub(crate) const ABORTED: (u32, &[u8]) = (2, b"reception aborted");
+/// Close of a reception that ended without a result: it may resume. The reason
+/// tells it from a receiver that closes without one once it has everything.
+const INTERRUPTED: (u32, &[u8]) = (0, b"reception interrupted");
+/// Close of a sender that stopped for good: nothing can be resumed from it.
+const SENDER_STOPPED: (u32, &[u8]) = (0, b"sender stopped");
+
+/// Closes the connection of a reception however its attempt ends, a time limit
+/// included. Dropping the connection would close it without a reason instead.
+struct Closing {
+    conn: iroh::endpoint::Connection,
+    with: (u32, &'static [u8]),
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.conn.close(self.with.0.into(), self.with.1);
+    }
+}
+
+/// Whether the sender ended the transfer for good.
+fn sender_stopped(conn: &iroh::endpoint::Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+            if u64::from(close.error_code) == u64::from(SENDER_STOPPED.0)
+                && &close.reason[..] == SENDER_STOPPED.1
+    )
+}
+
+/// Marker error when the sender of a code transfer stopped for good.
+#[derive(Debug)]
+pub(crate) struct SenderStopped;
+
+impl std::fmt::Display for SenderStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sender stopped the transfer; nothing was published, ask for a new code")
+    }
+}
+
+impl std::error::Error for SenderStopped {}
 
 /// Whether the receiver ended the transfer. Any other end (network loss, an
 /// interrupted receiver) waits for the same receiver to resume. A receiver
@@ -377,6 +565,27 @@ fn finished(conn: &iroh::endpoint::Connection, served: u64, total: u64) -> bool 
         || code == u64::from(ABORTED.0)
         || (code == 0 && reason.is_empty() && served >= total)
 }
+
+/// Whether the receiver ended the transfer without keeping the files.
+fn aborted(conn: &iroh::endpoint::Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+            if u64::from(close.error_code) == u64::from(ABORTED.0)
+    )
+}
+
+/// Marker error when the receiver ended a code transfer without keeping the files.
+#[derive(Debug)]
+pub(crate) struct NotReceived;
+
+impl std::fmt::Display for NotReceived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the receiver ended the transfer without keeping the files")
+    }
+}
+
+impl std::error::Error for NotReceived {}
 
 pub(crate) async fn serve_blobs(
     store: &Store,
@@ -429,11 +638,16 @@ pub(crate) async fn serve_counting(
     };
     #[cfg(not(debug_assertions))]
     let cut: Option<u64> = None;
+    let ui = progress.ui().clone();
     loop {
         tokio::select! {
             result = &mut transfer => { result?; break; }
             Some(ProviderMessage::Throttle(msg)) = rx.recv() => {
                 *served = served.saturating_add(msg.inner.size);
+                // The terminal line is redrawn by the tick below only.
+                if !ui.is_terminal() {
+                    progress.update(*served);
+                }
                 if cut.is_some_and(|after| *served >= after) {
                     conn.close(7u32.into(), b"test connection cut");
                     break;
@@ -445,6 +659,10 @@ pub(crate) async fn serve_counting(
                 let _ = msg.tx.send(Ok(())).await;
             }
             _ = tick.tick() => progress.report_bytes(*served),
+            () = ui.stopped() => {
+                conn.close(SENDER_STOPPED.0.into(), SENDER_STOPPED.1);
+                return Err(Stopped.into());
+            }
         }
     }
     // This describes locally served data, never remote publication.
@@ -479,8 +697,81 @@ pub async fn receive(
     output: &Path,
     options: ReceiveOptions,
 ) -> Result<()> {
-    receive_using(settings, target, output, options, None).await
+    receive_using(settings, target, output, options, None)
+        .await
+        .map(drop)
 }
+
+/// Marker error for a destination that cannot be used or written, or when
+/// replacement is declined by the user. Transparently delegates [`Display`] and
+/// [`Error::source`] to the wrapped error so CLI formatting stays unchanged.
+#[derive(Debug)]
+pub(crate) struct DestinationError {
+    error: anyhow::Error,
+    /// Whether the one-use code of the reception was used before this error, so
+    /// that another folder needs a new code.
+    pub(crate) code_used: bool,
+}
+
+impl DestinationError {
+    fn msg(message: impl Into<String>) -> anyhow::Error {
+        Self::wrap(anyhow::anyhow!(message.into()))
+    }
+
+    fn wrap(error: anyhow::Error) -> anyhow::Error {
+        if error.chain().any(|cause| cause.is::<Self>()) {
+            error
+        } else {
+            anyhow::Error::new(Self {
+                error,
+                code_used: false,
+            })
+        }
+    }
+}
+
+impl std::fmt::Display for DestinationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for DestinationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+/// Marker error when a transfer hits `--transfer-timeout`, with its explanation.
+#[derive(Debug)]
+pub(crate) struct TransferTimedOut(pub(crate) Cow<'static, str>);
+
+impl TransferTimedOut {
+    /// The time limit of a reception, whose verified data is kept.
+    pub(crate) const RECEPTION: Self = Self(Cow::Borrowed(
+        "file transfer timed out; check the sender and disk space, then retry; increase --transfer-timeout for large transfers",
+    ));
+}
+
+impl std::fmt::Display for TransferTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransferTimedOut {}
+
+/// Validated top-level names carried when the destination already holds identical files.
+#[derive(Debug)]
+pub(crate) struct IdenticalFiles(pub(crate) Vec<String>);
+
+impl std::fmt::Display for IdenticalFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&Refusal::Identical, f)
+    }
+}
+
+impl std::error::Error for IdenticalFiles {}
 
 fn parse_ticket(value: &str, settings: &Settings) -> Result<BlobTicket> {
     let ticket: BlobTicket = value
@@ -497,7 +788,7 @@ fn parse_ticket(value: &str, settings: &Settings) -> Result<BlobTicket> {
 
 /// Marks a lost connection: verified data stays in the store for another attempt.
 #[derive(Debug)]
-struct Lost;
+pub(crate) struct Lost;
 
 impl std::fmt::Display for Lost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -505,19 +796,23 @@ impl std::fmt::Display for Lost {
     }
 }
 
+impl std::error::Error for Lost {}
+
 fn lost(error: impl Into<anyhow::Error>) -> anyhow::Error {
     error.into().context(Lost)
 }
 
 /// Marks a sender never reached by this run: stop now, keeping earlier data.
 #[derive(Debug)]
-struct Unreachable;
+pub(crate) struct Unreachable;
 
 impl std::fmt::Display for Unreachable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("cannot reach the sender")
     }
 }
+
+impl std::error::Error for Unreachable {}
 
 /// Why a reception stopped before any byte was published, in terms a paired
 /// sender is told. Attached as context to the local error.
@@ -571,6 +866,9 @@ struct Reception<'a> {
     shown: Option<publication::Existing>,
     /// Whether this run reached the sender: only then is a failed connection retried.
     connected: bool,
+    /// Whether the last attempt had everything already, so that a sender still
+    /// waiting for this receiver does not know the result.
+    untold: bool,
     /// An existing destination holding exactly the offered files ends the
     /// reception as [`Refusal::Identical`] instead of a collision.
     identical_ends: bool,
@@ -579,11 +877,11 @@ struct Reception<'a> {
 }
 
 /// What a reception published, for its final line.
-struct Received {
+pub(crate) struct Received {
     /// Distinct top-level names, in collection order.
-    tops: Vec<String>,
-    files: usize,
-    bytes: u64,
+    pub tops: Vec<String>,
+    pub files: usize,
+    pub bytes: u64,
 }
 
 impl Received {
@@ -615,7 +913,8 @@ impl Received {
 impl Reception<'_> {
     /// Errors marked [`Lost`] may be retried; any other error ends the reception
     /// and tells the sender to stop.
-    async fn attempt(&mut self, progress: &mut Progress) -> Result<()> {
+    async fn attempt(&mut self, progress: &mut Progress) -> Result<Received> {
+        self.settings.ui.check_stopped()?;
         // After an interruption everything may already be here: no sender needed.
         let complete = self
             .store
@@ -629,6 +928,10 @@ impl Reception<'_> {
             self.connected = true;
             Some(conn.clone())
         } else if let Source::Ticket(ep, ticket) = self.source {
+            // A retry keeps the `Reconnecting` step sent when the connection was lost.
+            if !self.connected {
+                progress.app_step(Step::Connecting);
+            }
             progress.step("connecting to sender", None);
             let connected = self.connected;
             let failed = |error: anyhow::Error| {
@@ -638,36 +941,53 @@ impl Reception<'_> {
                     error.context(Unreachable)
                 }
             };
-            let conn = progress
-                .wait(tokio::time::timeout(
+            let conn = tokio::select! {
+                result = progress.wait(tokio::time::timeout(
                     self.settings.timeout,
                     ep.connect(ticket.addr().clone(), iroh_blobs::ALPN),
-                ))
-                .await
-                .context("peer connection timed out; keep send running and check relay configuration on both machines")
-                .map_err(failed)?
-                .context("cannot connect to peer; keep send running")
-                .map_err(failed)?;
+                )) => {
+                    result
+                        .context("peer connection timed out; keep send running and check relay configuration on both machines")
+                        .map_err(failed)?
+                        .context("cannot connect to peer; keep send running")
+                        .map_err(failed)?
+                }
+                () = self.settings.ui.stopped() => return Err(Stopped.into()),
+            };
             crate::stats::track(&conn);
             self.connected = true;
             Some(conn)
         } else {
             unreachable!("every source is handled")
         };
-        let result = self.transfer(conn.as_ref(), progress).await;
+        self.untold = conn.is_none();
         // A paired machine's connection carries the result in its own messages.
-        if let (Some(conn), Source::Ticket(..)) = (&conn, &self.source) {
+        let mut closing = match (&conn, &self.source) {
+            (Some(conn), Source::Ticket(..)) => Some(Closing {
+                conn: conn.clone(),
+                with: INTERRUPTED,
+            }),
+            _ => None,
+        };
+        let mut result = self.transfer(conn.as_ref(), progress).await;
+        if let Some(closing) = &mut closing {
             match &result {
-                Ok(_) => conn.close(PUBLISHED.0.into(), PUBLISHED.1),
-                Err(error) if error.downcast_ref::<Lost>().is_none() => {
-                    conn.close(ABORTED.0.into(), ABORTED.1)
+                Ok(_) => closing.with = PUBLISHED,
+                Err(error) if error.downcast_ref::<Lost>().is_some() => {
+                    if sender_stopped(&closing.conn) {
+                        result = Err(SenderStopped.into());
+                    }
                 }
-                Err(_) => {}
+                Err(error) if error.downcast_ref::<Stopped>().is_some() => {}
+                Err(_) => closing.with = ABORTED,
             }
         }
+        drop(closing);
         let received = result?;
-        done!("{}", received.summary(self.output, self.started.elapsed()));
-        Ok(())
+        if self.settings.ui.is_terminal() {
+            done!("{}", received.summary(self.output, self.started.elapsed()));
+        }
+        Ok(received)
     }
 
     async fn transfer(
@@ -681,10 +1001,10 @@ impl Reception<'_> {
         let mut payload = 0;
         if let Some(conn) = conn {
             progress.phase("reading collection metadata", None);
-            let (hash_seq, sizes) = progress
-                .wait(get_hash_seq_and_sizes(conn, &hash, METADATA_LIMIT, None))
-                .await
-                .map_err(lost)?;
+            let (hash_seq, sizes) = tokio::select! {
+                result = progress.wait(get_hash_seq_and_sizes(conn, &hash, METADATA_LIMIT, None)) => result.map_err(lost)?,
+                () = self.settings.ui.stopped() => return Err(Stopped.into()),
+            };
             let children_size = sizes
                 .iter()
                 .try_fold(0u64, |sum, size| sum.checked_add(*size))
@@ -714,10 +1034,10 @@ impl Reception<'_> {
                 .root(ChunkRanges::all())
                 .child(0, ChunkRanges::all())
                 .build(hash);
-            progress
-                .wait(async { self.store.remote().execute_get(conn.clone(), names).await })
-                .await
-                .map_err(lost)?;
+            tokio::select! {
+                result = progress.wait(async { self.store.remote().execute_get(conn.clone(), names).await }) => result.map_err(lost)?,
+                () = self.settings.ui.stopped() => return Err(Stopped.into()),
+            };
         }
         let collection = Collection::load(hash, self.store.as_ref()).await?;
         validate_names(collection.iter().map(|(name, _)| name.as_str()))
@@ -729,7 +1049,8 @@ impl Reception<'_> {
         .map_err(|error| error.context(Refusal::HiddenNames))?;
         let names = || collection.iter().map(|(name, _)| name.as_str());
         if self.shown.is_none() {
-            let existing = publication::existing(self.output, names())?;
+            let existing =
+                publication::existing(self.output, names()).map_err(DestinationError::wrap)?;
             if self.identical_ends
                 && !existing.is_empty()
                 && publication::identical(
@@ -737,17 +1058,33 @@ impl Reception<'_> {
                     collection.iter().map(|(name, hash)| (name.as_str(), *hash)),
                 )?
             {
-                return Err(anyhow::Error::new(Refusal::Identical));
+                let mut tops = Vec::new();
+                for (name, _) in collection.iter() {
+                    let top = name.split('/').next().unwrap_or(name);
+                    if !tops.iter().any(|seen| seen == top) {
+                        tops.push(top.to_owned());
+                    }
+                }
+                return Err(anyhow::Error::new(IdenticalFiles(tops)).context(Refusal::Identical));
             }
             match self.options.replacement {
                 Replacement::Refuse => existing
                     .ensure_empty("choose another --output, or omit --no-replace to be asked")
                     .map_err(|error| error.context(Refusal::Exists))?,
-                Replacement::Ask => ensure!(
-                    publication::confirm(existing.clone(), self.options.confirmation.as_ref())
-                        .await?,
-                    "file replacement declined; existing files kept"
-                ),
+                Replacement::Ask => {
+                    let confirmed = tokio::select! {
+                        result = publication::confirm(existing.clone(), self.options.confirmation.as_ref()) => result?,
+                        () = self.settings.ui.stopped() => return Err(Stopped.into()),
+                    };
+                    if self.settings.ui.is_stopped() {
+                        return Err(Stopped.into());
+                    }
+                    if !confirmed {
+                        return Err(DestinationError::msg(
+                            "file replacement declined; existing files kept",
+                        ));
+                    }
+                }
                 Replacement::Force => {}
             }
             self.shown = Some(existing);
@@ -771,8 +1108,14 @@ impl Reception<'_> {
             let mut complete = false;
             // Metadata arrives first: shown progress counts file contents only.
             let metadata = total.saturating_sub(payload);
+            progress.app_step(Step::Transferring);
             progress.step("receiving and verifying BLAKE3", Some(payload));
-            while let Some(item) = progress.wait(stream.next()).await {
+            loop {
+                let item = tokio::select! {
+                    item = progress.wait(stream.next()) => item,
+                    () = self.settings.ui.stopped() => return Err(Stopped.into()),
+                };
+                let Some(item) = item else { break };
                 match item {
                     GetProgressItem::Progress(bytes) => {
                         ensure!(bytes <= total, "transfer exceeds announced size");
@@ -794,6 +1137,7 @@ impl Reception<'_> {
             }
             progress.report_bytes(payload);
         }
+        self.settings.ui.check_stopped()?;
         progress.phase("checking collection paths and staging verified files", None);
         let collection = Collection::load(hash, self.store.as_ref()).await?;
         ensure!(!collection.is_empty(), "empty collection");
@@ -813,11 +1157,13 @@ impl Reception<'_> {
             bytes: 0,
         };
         for (name, hash) in collection.iter() {
+            self.settings.ui.check_stopped()?;
             let path = stage.join(validate_name(name)?);
             std::fs::create_dir_all(path.parent().unwrap())?;
-            progress
-                .wait(self.store.blobs().export(*hash, &path))
-                .await?;
+            tokio::select! {
+                result = progress.wait(self.store.blobs().export(*hash, &path)) => result?,
+                () = self.settings.ui.stopped() => return Err(Stopped.into()),
+            };
             let top = name.split('/').next().unwrap_or(name);
             if !received.tops.iter().any(|seen| seen == top) {
                 received.tops.push(top.to_owned());
@@ -827,43 +1173,73 @@ impl Reception<'_> {
                 .bytes
                 .saturating_add(std::fs::metadata(&path)?.len());
         }
+        self.settings.ui.check_stopped()?;
+        progress.app_step(Step::Publishing);
         progress.phase("publishing verified files to destination", None);
         let shown = self.shown.as_ref().context("missing destination check")?;
         ensure!(
             publication::existing(
                 self.output,
                 collection.iter().map(|(name, _)| name.as_str())
-            )? == *shown,
+            )
+            .map_err(DestinationError::wrap)?
+                == *shown,
             "destination changed while receiving; nothing was published"
         );
-        Publication::prepare(&stage, self.output, self.options.replacement)?
-            .confirmed(shown)?
-            .apply()?;
+        Publication::prepare(&stage, self.output, self.options.replacement)
+            .and_then(|plan| plan.confirmed(shown))
+            .and_then(Publication::apply)
+            .map_err(DestinationError::wrap)?;
         Ok(received)
+    }
+}
+
+/// How long a finished reception tries to reach a sender that may be gone.
+const TELL_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Tells the sender that a reception completed from data already here, so that
+/// it stops waiting for this receiver. The files are published either way.
+async fn tell_published(settings: &Settings, ep: &iroh::Endpoint, ticket: &BlobTicket) {
+    let told = async {
+        let conn = ep.connect(ticket.addr().clone(), iroh_blobs::ALPN).await?;
+        // An answer proves that the sender took this connection.
+        get_verified_size(&conn, &ticket.hash()).await?;
+        conn.close(PUBLISHED.0.into(), PUBLISHED.1);
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        told = tokio::time::timeout(TELL_DEADLINE.min(settings.timeout), told) => {
+            if !matches!(told, Ok(Ok(()))) {
+                detail!("receive: the sender could not be told that the files are published");
+            }
+        }
+        () = settings.ui.stopped() => {}
     }
 }
 
 /// The absolute destination and the existing directory that holds its
 /// working files (the destination itself, or its parent before it exists).
-fn destination(output: &Path) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn destination(output: &Path) -> Result<(PathBuf, PathBuf)> {
     let output = std::path::absolute(output)?;
-    if let Ok(metadata) = std::fs::symlink_metadata(&output) {
-        ensure!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
+    if let Ok(metadata) = std::fs::symlink_metadata(&output)
+        && (!metadata.is_dir() || metadata.file_type().is_symlink())
+    {
+        return Err(DestinationError::msg(format!(
             "{}: output must be a directory, not a file or symlink",
             output.display()
-        );
+        )));
     }
     let parent = if output.is_dir() {
         output.clone()
     } else {
         output.parent().context("output needs a parent")?.to_owned()
     };
-    ensure!(
-        parent.is_dir(),
-        "{}: no such folder; create it before using --output",
-        parent.display()
-    );
+    if !parent.is_dir() {
+        return Err(DestinationError::msg(format!(
+            "{}: no such folder; create it before using --output",
+            parent.display()
+        )));
+    }
     Ok((output, parent))
 }
 
@@ -887,23 +1263,29 @@ pub(crate) struct PeerReception<'a> {
     pub identical_ends: bool,
 }
 
+/// Verified data left by an interrupted reception from a paired machine.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct KeptPartial {
+    /// The directory holding the partial data, and what names it there.
+    pub parent: PathBuf,
+    pub target: String,
+}
+
 /// Receives the collection a paired machine offers on its connection: one
-/// attempt; a lost connection keeps verified data for the same offer.
+/// attempt; a lost connection keeps verified data for the same offer, described
+/// in `kept` with its size.
 pub(crate) async fn receive_offer(
     settings: &Settings,
     peer: PeerReception<'_>,
     output: &Path,
     options: &ReceiveOptions,
     progress: &mut Progress,
-) -> Result<()> {
+    kept: Option<&mut Option<(KeptPartial, u64)>>,
+) -> Result<Received> {
     let (output, parent) = destination(output)?;
-    let partial = Partial::open_peer(
-        &parent,
-        peer.machine,
-        &peer.hash.to_hex(),
-        &output,
-        peer.resume,
-    )?;
+    let target = Partial::peer_target(peer.machine, &peer.hash.to_hex(), &output);
+    let partial =
+        Partial::open_peer(&parent, &target, peer.resume).map_err(DestinationError::wrap)?;
     let work = partial.path().to_owned();
     let store = FsStore::load(work.join("store")).await?;
     let mut interrupted = false;
@@ -930,22 +1312,28 @@ pub(crate) async fn receive_offer(
             partial: Some(&partial),
             shown: None,
             connected: false,
+            untold: false,
             identical_ends: peer.identical_ends,
             started: std::time::Instant::now(),
         };
         let deadline =
             tokio::time::Instant::now() + Duration::from_secs_f64(options.transfer_timeout);
         match tokio::time::timeout_at(deadline, reception.attempt(progress)).await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(received)) => Ok(received),
             Ok(Err(error)) => {
-                interrupted = error.downcast_ref::<Lost>().is_some();
+                interrupted = error.downcast_ref::<Lost>().is_some()
+                    || error.downcast_ref::<Stopped>().is_some();
                 Err(error)
             }
             Err(_) => {
                 interrupted = true;
-                anyhow::bail!(
-                    "file transfer timed out; increase --transfer-timeout for large transfers"
-                )
+                if settings.ui.is_terminal() {
+                    anyhow::bail!(
+                        "file transfer timed out; increase --transfer-timeout for large transfers"
+                    )
+                } else {
+                    Err(anyhow::Error::new(TransferTimedOut::RECEPTION))
+                }
             }
         }
     }
@@ -953,6 +1341,8 @@ pub(crate) async fn receive_offer(
     store.shutdown().await?;
     if !interrupted {
         partial.discard();
+    } else if let (Some(kept), Some(bytes)) = (kept, partial.kept()) {
+        *kept = Some((KeptPartial { parent, target }, bytes));
     }
     result
 }
@@ -960,6 +1350,10 @@ pub(crate) async fn receive_offer(
 /// Whether a reception from a paired machine stopped on a lost connection.
 pub(crate) fn is_lost(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Lost>().is_some()
+        || error.downcast_ref::<TransferTimedOut>().is_some()
+        || error
+            .chain()
+            .any(|cause| cause.is::<Lost>() || cause.is::<TransferTimedOut>())
 }
 
 pub(crate) async fn receive_using(
@@ -968,12 +1362,23 @@ pub(crate) async fn receive_using(
     output: &Path,
     options: ReceiveOptions,
     endpoint: Option<&iroh::Endpoint>,
-) -> Result<()> {
+) -> Result<Received> {
+    receive_with_kept(settings, target, output, options, endpoint, None).await
+}
+
+pub(crate) async fn receive_with_kept(
+    settings: &Settings,
+    target: ReceiveTarget<'_>,
+    output: &Path,
+    options: ReceiveOptions,
+    endpoint: Option<&iroh::Endpoint>,
+    mut kept_out: Option<&mut Option<u64>>,
+) -> Result<Received> {
     // A borrowed endpoint means a chat reception, whose input shares the terminal.
-    let mut progress = if endpoint.is_some() {
+    let mut progress = if endpoint.is_some() && settings.ui.is_terminal() {
         Progress::lines("receive", !options.no_progress)
     } else {
-        Progress::new("receive", !options.no_progress)
+        Progress::with_ui("receive", !options.no_progress, settings.ui.clone())
     };
     // A code is paired once per reception; a session ticket needs the chat's endpoint.
     let session_ticket = match &target {
@@ -996,11 +1401,15 @@ pub(crate) async fn receive_using(
     // ends with its chat.
     let (partial, _temp) = if let ReceiveTarget::Code { code, .. } = &target {
         let id = format!("code:{}", pairing::normalize_code(code)?);
-        (Some(Partial::open(parent, &id)?), None)
+        (
+            Some(Partial::open(parent, &id).map_err(DestinationError::wrap)?),
+            None,
+        )
     } else {
         let temp = tempfile::Builder::new()
             .prefix(".iroh-")
-            .tempdir_in(parent)?;
+            .tempdir_in(parent)
+            .map_err(|error| DestinationError::wrap(error.into()))?;
         (None, Some(temp))
     };
     let work = partial.as_ref().map_or_else(
@@ -1027,6 +1436,22 @@ pub(crate) async fn receive_using(
         }
     }
     let store = FsStore::load(work.join("store")).await?;
+    // Populate verified byte count for a resumed partial transfer before any
+    // stop or network failure can occur, so `kept` reports the true size.
+    if let (Some(session), Some(partial)) = (&session, &partial)
+        && let Ok(ticket) = parse_ticket(&session.ticket, settings)
+        && let Ok(local) = store.remote().local(ticket.hash_and_format()).await
+    {
+        partial.received(local.local_bytes());
+    }
+    if let Err(error) = settings.ui.check_stopped() {
+        let _ = store.shutdown().await;
+        if let (Some(out), Some(partial)) = (kept_out.as_deref_mut(), &partial) {
+            *out = partial.kept();
+        }
+        return Err(error);
+    }
+    progress.app_step(Step::Registering);
     progress.phase("registering endpoint", None);
     // The temporary relay-only pairing endpoint is bound alongside the transfer
     // endpoint, so the two registrations take one relay round trip together.
@@ -1041,19 +1466,37 @@ pub(crate) async fn receive_using(
         // The transfer endpoint needs no address lookup: the sender's ticket
         // carries its addresses. Only a new pairing needs the joiner endpoint,
         // which finds the code's rendezvous by its derived ID.
-        let (ep, paired) = progress
-            .wait(async {
-                tokio::try_join!(network::bind_receiver(settings, key), async {
+        let registered = progress
+            .wait(both(
+                Box::pin(network::bind_receiver(settings, key)),
+                Box::pin(async {
                     if session.is_none() {
                         pairing::prepare_join(settings).await.map(Some)
                     } else {
                         Ok(None)
                     }
-                })
-            })
-            .await?;
-        joiner = paired;
-        Some(ep)
+                }),
+                async |ep: iroh::Endpoint| ep.close().await,
+                async |joiner: Option<pairing::Joiner>| {
+                    if let Some(joiner) = joiner {
+                        joiner.close().await;
+                    }
+                },
+            ))
+            .await;
+        match registered {
+            Ok((ep, paired)) => {
+                joiner = paired;
+                Some(ep)
+            }
+            Err(error) => {
+                let _ = store.shutdown().await;
+                if let (Some(out), Some(partial)) = (kept_out.as_deref_mut(), &partial) {
+                    *out = partial.kept();
+                }
+                return Err(error);
+            }
+        }
     } else {
         None
     };
@@ -1101,21 +1544,27 @@ pub(crate) async fn receive_using(
             partial: partial.as_ref(),
             shown: None,
             connected: false,
+            untold: false,
             identical_ends: false,
             started: std::time::Instant::now(),
         };
         loop {
             let error = match tokio::time::timeout_at(deadline, reception.attempt(&mut progress)).await {
-                Ok(Ok(())) => return Ok(()),
+                Ok(Ok(received)) => {
+                    if reception.untold {
+                        Box::pin(tell_published(settings, ep, &ticket)).await;
+                    }
+                    return Ok(received);
+                }
                 Ok(Err(error)) => error,
                 Err(_) => {
                     interrupted = true;
-                    anyhow::bail!(
-                        "file transfer timed out; check the sender and disk space, then retry; increase --transfer-timeout for large transfers"
-                    )
+                    return Err(anyhow::Error::new(TransferTimedOut::RECEPTION));
                 }
             };
-            if error.downcast_ref::<Unreachable>().is_some() {
+            if error.downcast_ref::<Stopped>().is_some()
+                || error.downcast_ref::<Unreachable>().is_some()
+            {
                 interrupted = true;
                 return Err(error);
             }
@@ -1124,27 +1573,68 @@ pub(crate) async fn receive_using(
                 return Err(error);
             }
             note!("{error:#}; reconnecting to sender");
-            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_secs(1))).await;
+            if reception.connected {
+                progress.app_step(Step::Reconnecting);
+            }
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_secs(1))) => {}
+                () = settings.ui.stopped() => {
+                    interrupted = true;
+                    return Err(Stopped.into());
+                }
+            }
         }
     }
     .await;
+    if let Some(joiner) = joiner {
+        joiner.close().await;
+    }
     if let Some(ep) = owned_ep {
         ep.close().await;
     }
-    store.shutdown().await?;
+    let shutdown = store.shutdown().await;
     // Success and deliberate stops remove the partial directory; an
     // interruption keeps it (see `Partial`'s drop, also run on Ctrl-C).
-    if let Some(partial) = partial
-        && !interrupted
-    {
-        partial.discard();
+    if let Some(partial) = partial {
+        if interrupted {
+            if let Some(out) = kept_out {
+                *out = partial.kept();
+            }
+        } else {
+            partial.discard();
+        }
     }
-    result
+    match result {
+        Ok(received) => {
+            shutdown?;
+            Ok(received)
+        }
+        Err(mut error) => {
+            // Past this point the sender has ended: the code cannot serve again.
+            if let Some(destination) = error.downcast_mut::<DestinationError>() {
+                destination.code_used = matches!(target, ReceiveTarget::Code { .. });
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destination_error_wrapper_preserves_error_chain_text() {
+        let raw = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ))
+        .context("cannot create /readonly");
+        let expected = format!("{raw:#}");
+        let wrapped = DestinationError::wrap(raw);
+        assert_eq!(format!("{wrapped:#}"), expected);
+        assert!(wrapped.chain().any(|cause| cause.is::<DestinationError>()));
+    }
 
     #[test]
     fn reception_summary_names_the_published_path() {
@@ -1227,6 +1717,133 @@ mod tests {
             .bind()
             .await
             .unwrap()
+    }
+
+    /// A folder that cannot hold the partial data of a fetch is a destination
+    /// problem, which another folder solves, with an unchanged explanation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unusable_folder_for_a_fetch_is_a_destination_error() {
+        let (sender, receiver) = (
+            local_endpoint(vec![iroh_blobs::ALPN.to_vec()]).await,
+            local_endpoint(vec![]).await,
+        );
+        let (addr, machine) = (sender.addr(), sender.id());
+        let accepting = tokio::spawn(async move {
+            let conn = sender.accept().await.unwrap().await.unwrap();
+            conn.closed().await;
+            sender.close().await;
+        });
+        let conn = receiver.connect(addr, iroh_blobs::ALPN).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (output, parent) = destination(temp.path()).unwrap();
+        let hash = Hash::new(b"offer");
+        // A file takes the place of the partial directory.
+        let target = Partial::peer_target(&machine, &hash.to_hex(), &output);
+        let partial = Partial::open_peer(&parent, &target, "again").unwrap();
+        let path = partial.path().to_owned();
+        partial.discard();
+        std::fs::write(&path, b"in the way").unwrap();
+        let expected = format!(
+            "{:#}",
+            Partial::open_peer(&parent, &target, "again").err().unwrap()
+        );
+        let settings = Settings {
+            relay: None,
+            token: None,
+            timeout: Duration::from_secs(5),
+            relay_only: false,
+            direct_only: true,
+            no_hints: true,
+            ui: crate::ui::Ui::Terminal,
+        };
+        let error = receive_offer(
+            &settings,
+            PeerReception {
+                conn: &conn,
+                machine: &machine,
+                hash,
+                resume: "again",
+                identical_ends: false,
+            },
+            &output,
+            &ReceiveOptions {
+                max_bytes: 1,
+                transfer_timeout: 5.0,
+                no_progress: true,
+                replacement: Replacement::Refuse,
+                confirmation: None,
+                hidden: false,
+            },
+            &mut Progress::with_ui("receive", false, crate::ui::Ui::Terminal),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        conn.close(0u32.into(), b"done");
+        accepting.await.unwrap();
+        receiver.close().await;
+        assert_eq!(format!("{error:#}"), expected);
+        let destination = crate::app::find_marker::<DestinationError>(&error)
+            .expect("another folder would solve this");
+        assert!(!destination.code_used);
+        assert_eq!(std::fs::read(&path).unwrap(), b"in the way");
+    }
+
+    /// A failed registration is reported without waiting for the other one,
+    /// and an endpoint already open is closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_registration_does_not_wait_for_the_other_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let closed = AtomicUsize::new(0);
+        let close = async |_: ()| {
+            closed.fetch_add(1, Ordering::SeqCst);
+        };
+        let after = |secs, ok| async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            ensure!(ok, "failed after {secs}");
+            Ok(())
+        };
+        let start = tokio::time::Instant::now();
+        assert!(
+            both(
+                Box::pin(after(1, true)),
+                Box::pin(after(2, true)),
+                close,
+                close
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+
+        // (seconds, success) of both sides, the end expected, the endpoints closed.
+        for (first, second, end, closes) in [
+            ((0, false), (30, true), 1, 0),
+            ((30, true), (0, false), 1, 0),
+            ((0, true), (3, false), 3, 1),
+            ((3, false), (0, true), 3, 1),
+            ((0, false), (0, true), 0, 1),
+        ] {
+            closed.store(0, Ordering::SeqCst);
+            let start = tokio::time::Instant::now();
+            let failed = both(
+                Box::pin(after(first.0, first.1)),
+                Box::pin(after(second.0, second.1)),
+                close,
+                close,
+            )
+            .await;
+            assert!(failed.is_err());
+            assert_eq!(start.elapsed().as_secs(), end, "{first:?} {second:?}");
+            assert_eq!(
+                closed.load(Ordering::SeqCst),
+                closes,
+                "{first:?} {second:?}"
+            );
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
     }
 
     /// The gate of the sender and of both chat sides: strangers are closed with

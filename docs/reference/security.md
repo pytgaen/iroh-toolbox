@@ -460,6 +460,61 @@ or a backup of it, can read those lines. A line typed after a space is sent
 without it and not kept. Terminal logs can still contain messages, private paths
 and the pairing code.
 
+## Desktop app
+
+The experimental desktop app (`iroh-toolbox-gui`, see the
+[desktop app guide](../guides/desktop-app.md); it may change or be removed in a
+future release) reuses the core library's
+pairing, transfer, publication and identity checks with the command line's
+default limits. It adds no protocol, no weaker path and no authentication logic
+of its own: the core decides who is admitted.
+
+- **Separate crate and attack surface.** The app renders with Rune, a large and
+  recent UI dependency that runs with your user's privileges next to the
+  machine key. That is the main added risk, which is why the app lives in its
+  own `gui/` crate with its own `Cargo.lock`: the `iroh-toolbox` command-line
+  binary never compiles or links Rune.
+- **No silent confirmation or accidental destructive choice.** The 6-digit
+  confirmation number cannot be skipped (`--no-verify` stays command-line only
+  and is refused by the app), never shows the other machine's expected number,
+  and has no default acceptance. Destructive confirmations (**Replace**,
+  **Remove**, **Stop and quit**) default to **Cancel** and never activate on
+  **Enter**; **Escape** cancels open questions and dialogs. **Discard** deletes
+  kept partial data without a second question, and **Enter** never triggers it.
+- **Passphrases and unlocked keys in memory.** When unlocking a protected
+  identity, the passphrase is entered in Rune's `SecretInput` (hidden from the
+  accessibility tree even when revealed) and moved into a `Zeroizing` buffer.
+  Copies made by the UI renderer, input method or operating system are outside
+  this guarantee. Once unlocked, the decrypted machine key remains cached in
+  process memory until the desktop app closes, matching a long-running CLI
+  server.
+- **Codes, clipboard and files.** Copying a generated six-word code uses Rune's
+  secret clipboard (`Tx::copy_secret`), which clears the clipboard after two
+  minutes if it still holds the code. A code you typed stays in process memory
+  while it can still be used: to resume a reception, or to correct it when no
+  machine answered. Codes, confirmation numbers, passphrases
+  and relay tokens never enter captured diagnostic logs, failure details,
+  window titles or `gui.toml`. Remote names and paths pass through `safe_text`
+  and render as plain text, never as Markdown or clickable links. **Show in
+  folder** reveals the received item in the system file manager; the app never
+  opens a received file.
+- **Chat privacy and admission.** Code-based chats always enforce the 6-digit
+  confirmation number (`--no-verify` is never enabled). A code admits one
+  person: once it expires or an attempt fails, it cannot be used again, and only
+  paired machines can still join. The chat header shows
+  explicitly whether the other side was admitted by a one-use code or as a
+  named paired machine. Chat messages pass through line-by-line control and
+  bidirectional-character escaping, render strictly as plain text, stay in
+  memory only and are never written to disk or captured logs. Incoming chat
+  file offers require choosing a destination folder explicitly and confirm
+  before replacing existing files.
+- **Paired-machines-only listeners.** Every server started from the desktop app
+  (inbox, peer sharing, ping server and benchmark server) authenticates paired
+  machines against the peer book (`--peers-only` for ping and benchmark); the
+  app never exposes open ticket-based ping or benchmark servers.
+- **No extra network traffic.** The app makes no connection outside iroh: no
+  telemetry, no update checks and no remote fonts or images.
+
 ## Summary of threats
 
 | Threat | Outcome |

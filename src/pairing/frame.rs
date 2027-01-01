@@ -1,8 +1,8 @@
 //! Frames, the closed set of pairing messages, and the channel that carries
 //! them while hashing the transcript.
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,6 +12,9 @@ use tokio::{
 };
 
 const FRAME_LIMIT: usize = 4096;
+const CLOSED: &str = "pairing connection closed";
+/// How long a failed read or write waits for the connection's close reason.
+const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -75,6 +78,110 @@ pub(super) struct PeerRecord {
     pub(super) signature: String,
 }
 
+/// Marker error when the SPAKE2 key confirmation fails (wrong code or burned attempt).
+#[derive(Debug)]
+pub(crate) struct WrongCode;
+
+impl std::fmt::Display for WrongCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(WRONG_CODE)
+    }
+}
+
+impl std::error::Error for WrongCode {}
+
+/// Marker error when the 6-digit confirmation numbers were declined or mismatched.
+#[derive(Debug)]
+pub(crate) struct NumberRefused(pub(crate) &'static str);
+
+impl std::fmt::Display for NumberRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NumberRefused {}
+
+/// Marker error when the person cancels the number question in the desktop app,
+/// unlike [`NumberRefused`], which reports wrong numbers.
+#[derive(Debug)]
+pub(crate) struct NumberCancelled;
+
+impl std::fmt::Display for NumberCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the confirmation number was cancelled")
+    }
+}
+
+impl std::error::Error for NumberCancelled {}
+
+/// Marker error when the other machine disabled the confirmation number (`--no-verify`).
+#[derive(Debug)]
+pub(crate) struct NumberSkipped(pub(crate) &'static str);
+
+impl std::fmt::Display for NumberSkipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NumberSkipped {}
+
+/// Marker error when the machines cannot pair together: another command, an
+/// incompatible version, or `Reason::Mismatch` received, which does not say which.
+#[derive(Debug)]
+pub(crate) struct Mismatch(pub(crate) Cow<'static, str>);
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+/// Marker context when the other machine closed the pairing itself, without a
+/// [`Reason`]. A lost network keeps the same text, as [`Interrupted`].
+#[derive(Debug)]
+pub(crate) struct PeerClosed;
+
+impl std::fmt::Display for PeerClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(CLOSED)
+    }
+}
+
+impl std::error::Error for PeerClosed {}
+
+/// Marker for a pairing that both machines had started and that a lost network
+/// or the time limit ended.
+#[derive(Debug)]
+pub(crate) struct Interrupted(pub(crate) &'static str);
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+/// Marker error when a person gave no free name for the new machine: `here`, or
+/// on the other machine.
+#[derive(Debug)]
+pub(crate) struct NameDeclined {
+    pub(crate) here: bool,
+    pub(crate) message: &'static str,
+}
+
+impl std::fmt::Display for NameDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for NameDeclined {}
+
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Reason {
@@ -121,6 +228,18 @@ impl Reason {
             }
         }
     }
+
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Mismatch => anyhow::Error::new(Mismatch(self.message().into())),
+            Self::Failed => anyhow::Error::new(WrongCode),
+            Self::Declined => anyhow::Error::new(NumberRefused(self.message())),
+            Self::NameTaken => anyhow::Error::new(NameDeclined {
+                here: false,
+                message: self.message(),
+            }),
+        }
+    }
 }
 
 pub(super) struct Channel {
@@ -146,19 +265,36 @@ impl Channel {
     }
 
     /// Explains a closed connection by the peer's abort reason, if it sent one.
-    fn closed(&self, error: impl Into<anyhow::Error>) -> anyhow::Error {
-        if let Some(ConnectionError::ApplicationClosed(close)) = self.conn.close_reason()
-            && let Some(reason) = Reason::from_code(close.error_code.into())
-        {
-            return anyhow::anyhow!(reason.message());
+    fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        let Some(ConnectionError::ApplicationClosed(close)) = self.conn.close_reason() else {
+            return error.context(Interrupted(CLOSED));
+        };
+        match Reason::from_code(close.error_code.into()) {
+            Some(reason) => reason.into_error(),
+            None => error.context(PeerClosed),
         }
-        error.into().context("pairing connection closed")
+    }
+
+    /// Like [`Self::explain`], for a failed read or write. A peer that leaves
+    /// may end its stream just before the connection: wait for the close that
+    /// tells why.
+    async fn closed(&self, error: impl Into<anyhow::Error>) -> anyhow::Error {
+        let _ = timeout(CLOSE_GRACE, self.conn.closed()).await;
+        self.explain(error.into())
+    }
+
+    /// Resolves once the connection ended, whoever ended it.
+    pub(super) fn ended(&self) -> impl Future<Output = ()> + Send + 'static {
+        let conn = self.conn.clone();
+        async move {
+            conn.closed().await;
+        }
     }
 
     /// Fails with the peer's reason when it already closed the connection.
     pub(super) fn check_open(&self) -> Result<()> {
         if self.conn.close_reason().is_some() {
-            return Err(self.closed(anyhow::anyhow!("the other machine ended the pairing")));
+            return Err(self.explain(anyhow::anyhow!("the other machine ended the pairing")));
         }
         Ok(())
     }
@@ -178,10 +314,10 @@ impl Channel {
         self.record(&bytes);
         // The other machine may have aborted while this one was busy.
         if let Err(error) = self.send.write_u16(bytes.len() as u16).await {
-            return Err(self.closed(error));
+            return Err(self.closed(error).await);
         }
         if let Err(error) = self.send.write_all(&bytes).await {
-            return Err(self.closed(error));
+            return Err(self.closed(error).await);
         }
         Ok(())
     }
@@ -189,17 +325,17 @@ impl Channel {
     pub(super) async fn read(&mut self) -> Result<Frame> {
         let size = match self.recv.read_u16().await {
             Ok(size) => usize::from(size),
-            Err(error) => return Err(self.closed(error)),
+            Err(error) => return Err(self.closed(error).await),
         };
         ensure!(size <= FRAME_LIMIT, "pairing message exceeds limit");
         let mut bytes = vec![0; size];
         if let Err(error) = self.recv.read_exact(&mut bytes).await {
-            return Err(self.closed(error));
+            return Err(self.closed(error).await);
         }
         let frame = parse_frame(&bytes)?;
         self.record(&bytes);
         if let Frame::Abort { reason } = frame {
-            bail!(reason.message());
+            return Err(reason.into_error());
         }
         Ok(frame)
     }

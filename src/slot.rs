@@ -401,7 +401,7 @@ impl Server {
             // Neither registered at a relay nor published: nothing to take over.
             return network::bind_keyed_on(settings, key, alpns, port).await;
         }
-        let watch = takeover::Watch::new(&self.slot);
+        let watch = takeover::Watch::new(&self.slot, settings.ui.clone());
         let ep = network::bind_keyed_on(settings, key, alpns, port)
             .instrument(watch.span())
             .await?;
@@ -931,14 +931,33 @@ fn undecided(conn: &Connection) -> bool {
     }
 }
 
+/// Marker error when the remote peer proved its identity and then reported
+/// that this machine is not in its peer book.
+#[derive(Debug)]
+pub(crate) struct NotPaired {
+    pub(crate) peer: String,
+    message: String,
+}
+
+impl std::fmt::Display for NotPaired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NotPaired {}
+
 /// The slot could not be reached, or gave no usable proof: nothing is known
 /// about the server's decision. Callers may name the command to run instead.
 #[derive(Debug)]
-pub struct Unavailable(String);
+pub struct Unavailable {
+    pub peer: String,
+    message: String,
+}
 
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -946,9 +965,12 @@ impl std::error::Error for Unavailable {}
 
 fn unavailable(remote: &Remote) -> anyhow::Error {
     let (peer, slot) = (&remote.peer, &remote.slot);
-    Unavailable(format!(
-        "cannot establish an authenticated connection to slot {slot} on {peer}: check that the server is running, the network and address (--addr), the slot name and compatible versions"
-    ))
+    Unavailable {
+        peer: peer.clone(),
+        message: format!(
+            "cannot establish an authenticated connection to slot {slot} on {peer}: check that the server is running, the network and address (--addr), the slot name and compatible versions"
+        ),
+    }
     .into()
 }
 
@@ -1133,9 +1155,12 @@ fn explain(
         };
     }
     if is(NOT_PAIRED) {
-        anyhow::anyhow!(
-            "{peer} does not know this machine; run `iroh-toolbox pair` on both machines"
-        )
+        anyhow::Error::new(NotPaired {
+            peer: peer.to_owned(),
+            message: format!(
+                "{peer} does not know this machine; run `iroh-toolbox pair` on both machines"
+            ),
+        })
     } else if is(NOT_ALLOWED) {
         anyhow::anyhow!("this {peer} server (slot {slot}) does not allow this machine (--allow)")
     } else if is(INVALID_PROOF) {

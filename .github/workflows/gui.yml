@@ -1,0 +1,199 @@
+name: GUI
+
+# Experimental desktop app (gui/). Separate from ci.yml, whose checks the ruleset
+# of main requires: a failure here stays red on the pull request, and a release
+# then publishes the command-line archives without the failed GUI ones.
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Not the group of ci.yml: a release calls both workflows on the same ref, and
+# they would cancel each other.
+concurrency:
+  group: gui-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  versions:
+    name: Read GUI versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.version.outputs.rust }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import sys, tomllib
+          from pathlib import Path
+          tools = tomllib.loads(Path("mise.toml").read_text())["tools"]
+          package = tomllib.loads(Path("Cargo.toml").read_text())["package"]
+          gui_package = tomllib.loads(Path("gui/Cargo.toml").read_text())["package"]
+          if gui_package["version"] != package["version"]:
+              sys.exit(f"gui/Cargo.toml version {gui_package['version']} differs from Cargo.toml {package['version']}")
+          print("rust=" + tools["rust"])
+          print("version=" + package["version"])
+          PY
+
+  gui-lint:
+    name: GUI Lint
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ needs.versions.outputs.rust }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: gui
+      - name: Verify that both lock files resolve shared dependencies alike
+        run: python scripts/check-locks.py
+      - run: cargo fmt --manifest-path gui/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path gui/Cargo.toml --locked --all-targets -- -D warnings
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          command: check advisories licenses sources
+          manifest-path: gui/Cargo.toml
+          arguments: --locked
+          rust-version: ${{ needs.versions.outputs.rust }}
+
+  gui-test:
+    name: GUI Test (${{ matrix.os }})
+    needs: versions
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ needs.versions.outputs.rust }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: gui
+      - run: cargo test --manifest-path gui/Cargo.toml --locked
+
+  gui-build:
+    name: Build GUI ${{ matrix.target }}
+    needs: [versions, gui-lint, gui-test]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            # Oldest glibc the archive runs on, independent of the runner's own.
+            # scripts/smoke-archive.py checks it (GUI_GLIBC_MINIMUM).
+            glibc: "2.28"
+            binary: iroh-toolbox-gui
+            ext: tar.gz
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            binary: iroh-toolbox-gui
+            ext: tar.gz
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            binary: iroh-toolbox-gui.exe
+            ext: zip
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
+      BINARY: ${{ matrix.binary }}
+      ASSET: iroh-toolbox-gui-v${{ needs.versions.outputs.version }}-${{ matrix.target }}.${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ needs.versions.outputs.rust }}
+          targets: ${{ matrix.target }}
+      # No cache here: release archives are built from a clean state.
+      - name: Install Zig
+        if: matrix.glibc
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.17.1
+      - name: Install cargo-zigbuild
+        if: matrix.glibc
+        run: cargo install cargo-zigbuild --version 0.25.1 --locked
+      - name: Build Linux against the oldest supported glibc
+        if: matrix.glibc
+        env:
+          GLIBC: ${{ matrix.glibc }}
+        run: |
+          ulimit -n 65536
+          cargo zigbuild --manifest-path gui/Cargo.toml --locked --release --target "$BUILD_TARGET.$GLIBC"
+      - name: Build native macOS or Windows
+        if: ${{ !matrix.glibc }}
+        env:
+          # Oldest macOS that Rune draws on (Metal, macOS 13); the command line
+          # supports macOS 11. Other targets ignore it.
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: cargo build --manifest-path gui/Cargo.toml --locked --release --target "$BUILD_TARGET"
+      - name: Check macOS architecture and minimum version
+        if: runner.os == 'macOS'
+        run: |
+          binary_path="gui/target/$BUILD_TARGET/release/$BINARY"
+          test "$(lipo -archs "$binary_path")" = arm64
+          otool -l "$binary_path" | grep -A4 LC_BUILD_VERSION | grep -E '^ *minos 13\.0$'
+      - name: Check release GUI executable
+        run: |
+          binary_path="gui/target/$BUILD_TARGET/release/$BINARY"
+          "$binary_path" --version
+          "$binary_path" --version | grep -Fi 'experimental'
+          "$binary_path" -V
+          "$binary_path" --help | grep -Fi 'experimental'
+      - name: Package experimental GUI executable, offline guide and provenance
+        run: python scripts/package-release.py --gui --binary "gui/target/$BUILD_TARGET/release/$BINARY" --target "$BUILD_TARGET" --label "v${{ needs.versions.outputs.version }}"
+      - name: Verify extracted GUI archive
+        run: python scripts/smoke-archive.py --gui "dist/$ASSET"
+      - name: Upload GUI binary artifact
+        if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gui-binary-${{ matrix.target }}
+          path: |
+            dist/${{ env.ASSET }}
+            dist/${{ env.ASSET }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Store GUI binary artifact with act
+        if: ${{ env.ACT }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gui-binary-${{ matrix.target }}
+          path: |
+            dist/${{ env.ASSET }}
+            dist/${{ env.ASSET }}.sha256
+          if-no-files-found: error

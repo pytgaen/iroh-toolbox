@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, SecretKey, TransportAddr,
     Watcher,
@@ -19,6 +19,18 @@ use crate::config::Settings;
 
 pub const PING_ALPN: &[u8] = b"iroh-toolbox/ping/1";
 pub const BENCH_ALPN: &[u8] = b"iroh-toolbox/bench/1";
+
+/// Marker error when no relay can be reached or relay authentication fails.
+#[derive(Debug)]
+pub(crate) struct Offline(String);
+
+impl std::fmt::Display for Offline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Offline {}
 
 fn relay_mode(settings: &Settings) -> RelayMode {
     if settings.direct_only {
@@ -187,16 +199,23 @@ async fn bind_with(
         Some(port) => format!("cannot bind UDP port {port}; is it already in use?"),
         None => "cannot open iroh endpoint".to_owned(),
     })?;
-    if !settings.direct_only
-        && let Err(error) = wait_online(&ep, settings).await
-    {
-        if settings.relay.is_some() || settings.relay_only {
-            ep.close().await;
-            return Err(error);
+    if !settings.direct_only {
+        let online = tokio::select! {
+            result = wait_online(&ep, settings) => result,
+            () = settings.ui.stopped() => {
+                ep.close().await;
+                return Err(crate::ui::Stopped.into());
+            }
+        };
+        if let Err(error) = online {
+            if settings.relay.is_some() || settings.relay_only {
+                ep.close().await;
+                return Err(error);
+            }
+            note!(
+                "public relays unavailable; continuing with direct addresses only (use --direct-only to skip relay registration)"
+            );
         }
-        note!(
-            "public relays unavailable; continuing with direct addresses only (use --direct-only to skip relay registration)"
-        );
     }
     Ok(ep)
 }
@@ -210,10 +229,13 @@ async fn wait_online(ep: &Endpoint, settings: &Settings) -> Result<()> {
         tokio::select! {
             _ = ep.online() => return Ok(()),
             next = statuses.next() => {
-                let Some(relays) = next else { bail!("relay status watcher closed"); };
+                let Some(relays) = next else { return Err(anyhow::Error::new(Offline("relay status watcher closed".into()))); };
                 for relay in relays {
                     if let Some(reason) = relay.auth_denied_reason() {
-                        bail!("relay authentication denied: {}; select a token accepted by this relay (without the Bearer prefix)", settings.redact(reason));
+                        return Err(anyhow::Error::new(Offline(format!(
+                            "relay authentication denied: {}; select a token accepted by this relay (without the Bearer prefix)",
+                            settings.redact(reason)
+                        ))));
                     }
                     if let Some(error) = relay.last_error() {
                         last_error = Some(settings.redact(format!("{error:#}")));
@@ -221,8 +243,12 @@ async fn wait_online(ep: &Endpoint, settings: &Settings) -> Result<()> {
                 }
             }
             _ = &mut deadline => {
-                if let Some(error) = last_error { bail!("relay registration failed: {error}"); }
-                bail!("relay registration timed out: no usable relay; check DNS/TLS and HTTP probes /ping and /generate_204 (these probes do not send bearer)");
+                if let Some(error) = last_error {
+                    return Err(anyhow::Error::new(Offline(format!("relay registration failed: {error}"))));
+                }
+                return Err(anyhow::Error::new(Offline(
+                    "relay registration timed out: no usable relay; check DNS/TLS and HTTP probes /ping and /generate_204 (these probes do not send bearer)".into()
+                )));
             }
         }
     }
@@ -848,6 +874,19 @@ pub fn explain_busy(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+pub(crate) fn path_route_and_carrier(conn: &Connection) -> (String, String) {
+    let paths = conn.paths();
+    let selected = paths.iter().find(|p| p.is_selected());
+    match selected {
+        Some(path) => match path.remote_addr() {
+            TransportAddr::Relay(_) => ("relay".into(), "WebSocket/TCP".into()),
+            TransportAddr::Ip(_) => ("direct".into(), "UDP".into()),
+            _ => ("unknown".into(), "unknown".into()),
+        },
+        None => ("unknown".into(), "unknown".into()),
+    }
+}
+
 pub fn path_info(conn: &Connection) -> Value {
     let paths = conn.paths();
     let selected = paths.iter().find(|p| p.is_selected());
@@ -903,6 +942,40 @@ pub async fn relay_check(settings: &Settings, as_json: bool) -> Result<()> {
     }
     ep.close().await;
     Ok(())
+}
+
+/// Checks relay registration for the desktop app with cooperative shutdown and
+/// redacted relay URL output.
+pub(crate) async fn relay_check_returning(
+    settings: &Settings,
+) -> Result<crate::app::RelayCheckResult> {
+    ensure!(
+        !settings.direct_only,
+        "relay check cannot run with --direct-only"
+    );
+    settings.ui.check_stopped()?;
+    settings.ui.step(crate::app::Step::Registering);
+    let start = Instant::now();
+    let mut registration = settings.clone();
+    registration.relay_only = true;
+    let ep = bind(&registration, vec![]).await?;
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        return Err(crate::ui::Stopped.into());
+    }
+    let addr = ep.addr();
+    let relay = addr
+        .relay_urls()
+        .next()
+        .context("relay registration completed without a relay address")?;
+    let safe_relay = crate::progress::safe_text(&settings.redact(relay.as_str()));
+    let registration_ms = start.elapsed().as_secs_f64() * 1000.0;
+    ep.close().await;
+    Ok(crate::app::RelayCheckResult {
+        relay: safe_relay,
+        custom: settings.relay.is_some(),
+        registration_ms,
+    })
 }
 
 pub fn inspect_ticket(value: &str, as_json: bool) -> Result<()> {
@@ -1019,6 +1092,7 @@ mod tests {
             relay_only: false,
             direct_only: false,
             no_hints: true,
+            ui: crate::ui::Ui::Terminal,
         }
     }
 

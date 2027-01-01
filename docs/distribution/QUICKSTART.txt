@@ -12,7 +12,7 @@ manifest from the same release. Verify before extracting. On Linux, in the
 download directory:
   sha256sum --check --ignore-missing iroh-toolbox-<label>-sha256sums.txt
 On macOS:
-  grep <target>.tar.gz iroh-toolbox-<label>-sha256sums.txt | shasum -a 256 -c
+  grep iroh-toolbox-<label>-<target>.tar.gz iroh-toolbox-<label>-sha256sums.txt | shasum -a 256 -c
 On Windows PowerShell:
   Get-FileHash .\iroh-toolbox-<label>-<target>.zip -Algorithm SHA256
 Compare all 64 hexadecimal characters with the archive's entry in the manifest.
@@ -38,11 +38,11 @@ install script, which performs the same checks:
 
 To complete commands, options, paths and paired machines with the Tab key, add
 the line for your shell to its profile, then open a new terminal:
-  Bash:        source <(iroh-toolbox completions bash)
-  Bash 3.2:    eval "$(iroh-toolbox completions bash)"      (macOS)
-  Zsh:         source <(iroh-toolbox completions zsh)       (after compinit)
-  Fish:        iroh-toolbox completions fish | source
-  PowerShell:  iroh-toolbox completions powershell | Out-String | Invoke-Expression
+  Bash:        source <(iroh-toolbox setup completion bash)
+  Bash 3.2:    eval "$(iroh-toolbox setup completion bash)"      (macOS)
+  Zsh:         source <(iroh-toolbox setup completion zsh)       (after compinit)
+  Fish:        iroh-toolbox setup completion fish | source
+  PowerShell:  iroh-toolbox setup completion powershell | Out-String | Invoke-Expression
 
 FIRST FOLDER (two machines, A and B)
 Both machines need the executable. Work in writable directories. Create a
