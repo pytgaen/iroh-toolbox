@@ -14,7 +14,23 @@ use iroh::{
 };
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::takeover::{check, dns_lookup};
+use crate::{
+    app::Warning,
+    takeover::{check, dns_lookup},
+    ui::Ui,
+};
+
+/// Marker error when pairing timed out with no machine answering the code.
+#[derive(Debug)]
+pub(crate) struct NoAnswer(pub(super) String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
 
 /// A failed attempt is repeated unchanged only every this many attempts.
 const REPEAT_EVERY: u32 = 10;
@@ -144,13 +160,19 @@ impl Readback {
     }
 }
 
-fn show(event: Option<Event>) {
+fn show(event: Option<Event>, ui: &Ui) {
     match event {
         Some(Event::Published) => detail!("pairing: rendezvous address published on dns.iroh.link"),
-        Some(Event::PublishedLate) => note!("note: this code's address is now published"),
-        Some(Event::NotVisible) => note!(
-            "warning: this code's address is not visible on dns.iroh.link; the other machine cannot find this machine until it is (check that this machine can reach https://dns.iroh.link)"
-        ),
+        Some(Event::PublishedLate) => {
+            note!("note: this code's address is now published");
+            ui.warning(Warning::CodeVisible);
+        }
+        Some(Event::NotVisible) => {
+            note!(
+                "warning: this code's address is not visible on dns.iroh.link; the other machine cannot find this machine until it is (check that this machine can reach https://dns.iroh.link)"
+            );
+            ui.warning(Warning::CodeNotVisible);
+        }
         Some(Event::Differs) => {
             detail!("pairing: the rendezvous address record is not this machine's; checking again")
         }
@@ -161,7 +183,7 @@ fn show(event: Option<Event>) {
 /// Reads the rendezvous record of `ep` back from n0's DNS until it is there,
 /// and warns once if that takes too long. Never ends by itself: race it
 /// against the accept, so that it stops with it.
-pub(super) async fn watch_publication(ep: &Endpoint) -> Infallible {
+pub(super) async fn watch_publication(ep: &Endpoint, ui: Ui) -> Infallible {
     if let Some(lookup) = dns_lookup(ep) {
         let warn_at = Instant::now() + WARN_AFTER;
         let mut state = Readback::default();
@@ -169,16 +191,16 @@ pub(super) async fn watch_publication(ep: &Endpoint) -> Infallible {
             tokio::select! {
                 verdict = check(&lookup, ep) => {
                     let (event, done) = state.verdict(verdict);
-                    show(event);
+                    show(event, &ui);
                     if done {
                         break;
                     }
                 }
-                () = sleep_until(warn_at), if !state.warned => show(state.overdue()),
+                () = sleep_until(warn_at), if !state.warned => show(state.overdue(), &ui),
             }
             tokio::select! {
                 () = sleep(POLL) => {}
-                () = sleep_until(warn_at), if !state.warned => show(state.overdue()),
+                () = sleep_until(warn_at), if !state.warned => show(state.overdue(), &ui),
             }
         }
     }
@@ -223,6 +245,7 @@ mod tests {
             relay_only: false,
             direct_only: false,
             no_hints: false,
+            ui: Ui::Terminal,
         };
         assert_eq!(
             settings.redact(one_line("relay said\n s3cret rejected")),

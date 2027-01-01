@@ -1,4 +1,14 @@
-use std::{env, fmt::Write, fs, path::PathBuf, process::Command};
+use std::{
+    env,
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+mod win_icon {
+    include!("build_win_icon.rs");
+}
 
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git").args(args).output().ok()?;
@@ -10,6 +20,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_win_icon.rs");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=Cargo.toml");
     // Follow both symbolic and detached HEADs, including linked worktrees.
@@ -57,6 +68,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608");
         }
     }
+    win_icon::embed_windows_icon(Path::new("assets/iroh-toolbox.ico"));
 
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("version.txt");
     fs::write(output, version.trim_end()).expect("write version metadata");

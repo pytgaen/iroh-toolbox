@@ -5,7 +5,7 @@ use iroh::RelayUrl;
 use serde::Deserialize;
 use url::Url;
 
-use crate::cli::Options;
+use crate::{cli::Options, ui::Ui};
 
 #[derive(Clone)]
 pub struct Settings {
@@ -15,6 +15,7 @@ pub struct Settings {
     pub relay_only: bool,
     pub direct_only: bool,
     pub no_hints: bool,
+    pub ui: Ui,
 }
 
 #[derive(Default, Deserialize)]
@@ -117,6 +118,7 @@ impl Settings {
             relay_only: options.relay_only,
             direct_only: options.direct_only,
             no_hints: options.no_hints,
+            ui: Ui::Terminal,
         })
     }
 

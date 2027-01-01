@@ -1190,6 +1190,7 @@ mod tests {
                 relay_only: false,
                 direct_only: true,
                 no_hints: true,
+                ui: crate::ui::Ui::Terminal,
             };
             let to = vec![
                 format!("web={}", labelled_echo(b"web:").await),

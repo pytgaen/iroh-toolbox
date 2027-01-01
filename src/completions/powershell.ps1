@@ -1,5 +1,5 @@
 # iroh-toolbox completion for PowerShell. Load it from $PROFILE:
-#   iroh-toolbox completions powershell | Out-String | Invoke-Expression
+#   iroh-toolbox setup completion powershell | Out-String | Invoke-Expression
 Register-ArgumentCompleter -Native -CommandName '@BIN@' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
 

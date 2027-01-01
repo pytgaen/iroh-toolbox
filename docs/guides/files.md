@@ -11,7 +11,8 @@ Three workflows move files and folders:
 The last two use no code: both machines prove the keys they exchanged with
 `iroh-toolbox pair` (see [machine pairing](../reference/peers.md)). Every
 reception verifies BLAKE3 hashes, applies `--max-bytes` and stages files before
-publication.
+publication. For everyday pairing and file transfers without a terminal, see
+the [experimental desktop app guide](desktop-app.md).
 
 ## Send and receive
 

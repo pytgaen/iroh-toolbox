@@ -8,6 +8,7 @@ import os
 import queue
 import shlex
 import socket
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -15,17 +16,237 @@ import threading
 import time
 import urllib.request
 import zipfile
+import zlib
 from contextlib import ExitStack
 from pathlib import Path
 
+# Oldest glibc that the published Linux desktop app runs on: the suffix of the
+# zigbuild target in .github/workflows/gui.yml, and the minimum in the guides.
+GUI_GLIBC_MINIMUM = "2.28"
+# Size in pixels of the image that `iroh-toolbox-gui --self-test` writes: the
+# default window, 720x560, at the 2x scale of headless images.
+GUI_SELF_TEST_SIZE = (1440, 1120)
+GUI_NOTICES = ("Copyright (c) 2026 Anomaly", "Third-Party Notices", "The Inter Project Authors",
+               "SIL OPEN FONT LICENSE Version 1.1")
 
-def unpack(archive, destination):
+
+def required_glibc(binary):
+    """The newest glibc symbol version that a 64-bit little-endian ELF cannot start without."""
+    data = Path(binary).read_bytes()
+    if data[:6] != b"\x7fELF\x02\x01":
+        raise ValueError("not a 64-bit little-endian ELF executable")
+    table, = struct.unpack_from("<Q", data, 0x28)
+    entry_size, count = struct.unpack_from("<HH", data, 0x3A)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", data, table + index * entry_size) for index in range(count)]
+    versions = []
+    for _, kind, _, _, offset, _, link, entries, _, _ in sections:
+        if kind != 0x6FFFFFFE:  # SHT_GNU_verneed
+            continue
+        names = sections[link][4]
+        for _ in range(entries):
+            _, needed, _, first, following = struct.unpack_from("<HHIII", data, offset)
+            cursor = offset + first
+            for _ in range(needed):
+                _, flags, _, name, step = struct.unpack_from("<IHHII", data, cursor)
+                version = data[names + name:data.index(b"\0", names + name)].decode()
+                # The loader accepts a missing version that is only weakly referenced.
+                if version.startswith("GLIBC_") and version[6].isdigit() and not flags & 2:
+                    versions.append(tuple(int(part) for part in version[6:].split(".")))
+                cursor += step
+            offset += following
+    if not versions:
+        raise ValueError("no glibc version requirement found")
+    return ".".join(map(str, max(versions)))
+
+
+def verify_glibc(binary, label):
+    """Fail when a published Linux archive needs a newer glibc than the documented minimum."""
+    required = required_glibc(binary)
+    if tuple(map(int, required.split("."))) <= tuple(map(int, GUI_GLIBC_MINIMUM.split("."))):
+        return f"glibc {required}"
+    problem = f"executable requires glibc {required}, newer than the documented minimum {GUI_GLIBC_MINIMUM}"
+    if "-dev" not in label:
+        raise ValueError(problem)
+    print(f"note: {problem}; this local build is not for publication")
+    return f"glibc {required} (local build)"
+
+
+def read_png(path):
+    """Decode an 8-bit RGB or RGBA PNG; returns its width, height and set of pixel values."""
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG file")
+    offset, header, compressed, ended = 8, None, b"", False
+    while offset < len(data) and not ended:
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        body = data[offset + 8:offset + 8 + length]
+        if len(body) != length or struct.unpack_from(">I", data, offset + 8 + length)[0] != zlib.crc32(kind + body):
+            raise ValueError("corrupt PNG chunk")
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            compressed += body
+        ended = kind == b"IEND"
+        offset += 12 + length
+    if header is None or not ended:
+        raise ValueError("truncated PNG file")
+    width, height, depth, color, _, _, interlace = header
+    if depth != 8 or color not in (2, 6) or interlace:
+        raise ValueError(f"unsupported PNG format: depth {depth}, color type {color}, interlace {interlace}")
+    channels = 3 if color == 2 else 4
+    stride = width * channels
+    raw = zlib.decompress(compressed)
+    if len(raw) != height * (stride + 1):
+        raise ValueError("PNG image data has the wrong size")
+    previous, pixels = bytearray(stride), set()
+    for row in range(height):
+        start = row * (stride + 1)
+        line = bytearray(raw[start + 1:start + 1 + stride])
+        method = raw[start]
+        if method > 4:
+            raise ValueError("invalid PNG filter")
+        for index in range(stride) if method else ():
+            left = line[index - channels] if index >= channels else 0
+            up = previous[index]
+            if method == 1:
+                predicted = left
+            elif method == 2:
+                predicted = up
+            elif method == 3:
+                predicted = (left + up) // 2
+            else:
+                corner = previous[index - channels] if index >= channels else 0
+                estimate = left + up - corner
+                predicted = min((left, up, corner), key=lambda value: abs(estimate - value))
+            line[index] = (line[index] + predicted) & 255
+        pixels.update(bytes(line[index:index + channels]) for index in range(0, stride, channels))
+        previous = line
+    return width, height, pixels
+
+
+def verify_windows_pe_icon(binary):
+    """Verify that a Windows PE executable embeds RT_GROUP_ICON ID 1 and valid RT_ICON frames."""
+    data = Path(binary).read_bytes()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("not a Windows MZ/PE executable")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\0\0":
+        raise ValueError("missing PE signature")
+    num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    if opt_size < 2 or opt_off + opt_size > len(data):
+        raise ValueError("PE optional header out of bounds")
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x20B:  # PE32+
+        num_dd_off, dd_off = opt_off + 108, opt_off + 112
+    elif magic == 0x10B:  # PE32
+        num_dd_off, dd_off = opt_off + 92, opt_off + 96
+    else:
+        raise ValueError(f"unsupported PE optional header magic: {magic:#x}")
+    if dd_off + 3 * 8 > opt_off + opt_size:
+        raise ValueError("PE optional header too small for resource directory")
+    num_dd = struct.unpack_from("<I", data, num_dd_off)[0]
+    if num_dd <= 2:
+        raise ValueError("PE optional header omits resource data directory")
+    rsrc_rva, rsrc_size = struct.unpack_from("<II", data, dd_off + 2 * 8)
+    if rsrc_rva == 0 or rsrc_size == 0:
+        raise ValueError("PE executable has no .rsrc resource directory (missing icon)")
+
+    sections = []
+    sec_off = opt_off + opt_size
+    if sec_off + num_sections * 40 > len(data):
+        raise ValueError("PE section table out of bounds")
+    for _ in range(num_sections):
+        vsize, va, rsize, ra = struct.unpack_from("<IIII", data, sec_off + 8)
+        sections.append((va, max(vsize, rsize), ra, rsize))
+        sec_off += 40
+
+    def rva_to_offset(rva, length=1):
+        for va, span, ra, rsize in sections:
+            if va <= rva and (rva - va) + length <= rsize:
+                off = ra + (rva - va)
+                if off + length <= len(data):
+                    return off
+        raise ValueError(f"RVA {rva:#x} (len {length}) is outside mapped PE sections")
+
+    rsrc_base = rva_to_offset(rsrc_rva, min(rsrc_size, 16))
+
+    def read_dir(rel_off):
+        if rel_off + 16 > rsrc_size:
+            raise ValueError("resource directory out of .rsrc bounds")
+        off = rsrc_base + rel_off
+        if off + 16 > len(data):
+            raise ValueError("resource directory out of file bounds")
+        named, id_count = struct.unpack_from("<HH", data, off + 12)
+        total = named + id_count
+        if rel_off + 16 + total * 8 > rsrc_size or off + 16 + total * 8 > len(data):
+            raise ValueError("resource directory entries out of bounds")
+        entries = []
+        cursor = off + 16
+        for _ in range(total):
+            entry_id, entry_val = struct.unpack_from("<II", data, cursor)
+            entries.append((entry_id, entry_val))
+            cursor += 8
+        return entries
+
+    root_entries = dict(read_dir(0))
+    if 3 not in root_entries or 14 not in root_entries:
+        raise ValueError("PE .rsrc directory must contain both RT_ICON (3) and RT_GROUP_ICON (14)")
+
+    def collect_type(type_val):
+        if not (type_val & 0x8000_0000):
+            raise ValueError("expected resource subdirectory")
+        result = {}
+        for res_id, res_val in read_dir(type_val & 0x7FFF_FFFF):
+            if not (res_val & 0x8000_0000):
+                raise ValueError("expected language subdirectory")
+            lang_entries = read_dir(res_val & 0x7FFF_FFFF)
+            if not lang_entries:
+                raise ValueError(f"empty language directory for resource {res_id}")
+            _, data_entry_rel = lang_entries[0]
+            if data_entry_rel & 0x8000_0000:
+                raise ValueError("unexpected nested subdirectory at data leaf")
+            if data_entry_rel + 16 > rsrc_size or rsrc_base + data_entry_rel + 16 > len(data):
+                raise ValueError("resource data entry out of bounds")
+            data_rva, size = struct.unpack_from("<II", data, rsrc_base + data_entry_rel)
+            file_off = rva_to_offset(data_rva, size)
+            result[res_id] = data[file_off : file_off + size]
+        return result
+
+    icons = collect_type(root_entries[3])
+    groups = collect_type(root_entries[14])
+    if 1 not in groups:
+        raise ValueError("missing RT_GROUP_ICON resource ID 1")
+    group = groups[1]
+    if len(group) < 6:
+        raise ValueError("RT_GROUP_ICON resource is truncated")
+    reserved, res_type, count = struct.unpack_from("<HHH", group, 0)
+    if reserved != 0 or res_type != 1 or count == 0 or len(group) < 6 + count * 14:
+        raise ValueError("invalid RT_GROUP_ICON header")
+    for idx in range(count):
+        bytes_in_res, icon_id = struct.unpack_from("<IH", group, 6 + idx * 14 + 8)
+        if icon_id not in icons:
+            raise ValueError(f"RT_GROUP_ICON references missing RT_ICON ID {icon_id}")
+        payload = icons[icon_id]
+        if len(payload) != bytes_in_res:
+            raise ValueError(f"RT_ICON ID {icon_id} size mismatch ({len(payload)} != {bytes_in_res})")
+        if not (payload.startswith(b"\x89PNG\r\n\x1a\n") or (len(payload) >= 40 and struct.unpack_from("<I", payload, 0)[0] == 40)):
+            raise ValueError(f"RT_ICON ID {icon_id} is neither a PNG nor a DIB bitmap")
+    return count
+
+
+def unpack(archive, destination, *, gui=False):
     checksum_file = archive.with_name(archive.name + ".sha256")
     checksum, name = checksum_file.read_text().strip().split(maxsplit=1)
     if name != archive.name or hashlib.sha256(archive.read_bytes()).hexdigest() != checksum:
         raise ValueError("archive checksum mismatch")
-    executable = "iroh-toolbox.exe" if archive.suffix == ".zip" else "iroh-toolbox"
-    expected = {executable, "LICENSE.txt", "NOTICE.txt", "QUICKSTART.txt", "BUILD.json"}
+    program = "iroh-toolbox-gui" if gui else "iroh-toolbox"
+    executable = f"{program}.exe" if archive.suffix == ".zip" else program
+    guide_name = "QUICKSTART-GUI.txt" if gui else "QUICKSTART.txt"
+    expected = {executable, "LICENSE.txt", "NOTICE.txt", guide_name, "BUILD.json"}
+    if gui:
+        expected.add("THIRD-PARTY.txt")
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as source:
             if set(source.namelist()) != expected or len(source.namelist()) != len(expected):
@@ -44,6 +265,8 @@ def unpack(archive, destination):
     build = json.loads((destination / "BUILD.json").read_text())
     if hashlib.sha256(binary.read_bytes()).hexdigest() != build["binary_sha256"]:
         raise ValueError("executable checksum mismatch")
+    if archive.suffix == ".zip":
+        verify_windows_pe_icon(binary)
     return binary, build
 
 
@@ -288,15 +511,85 @@ def smoke(archive):
         print(f"{archive.name}: SHA-256, code-paired folder, empty file, collision refusal and two HTTP requests to a paired machine passed ({build['target']})")
 
 
+def smoke_gui(archive):
+    with tempfile.TemporaryDirectory(prefix="iroh-gui-archive-") as temporary:
+        root = Path(temporary)
+        binary, build = unpack(archive, root, gui=True)
+        if build.get("experimental") is not True or build.get("package") != "iroh-toolbox-gui":
+            raise RuntimeError("GUI BUILD.json must record package and experimental status")
+        guide = (root / "QUICKSTART-GUI.txt").read_text(encoding="utf-8").lower()
+        if "experimental" not in guide or "removed" not in guide:
+            raise RuntimeError("QUICKSTART-GUI.txt must state that the GUI is experimental and may be removed")
+        notices = (root / "THIRD-PARTY.txt").read_text(encoding="utf-8")
+        if missing := [text for text in GUI_NOTICES if text not in notices]:
+            raise RuntimeError(f"THIRD-PARTY.txt lacks the notices of Rune or Inter: {missing}")
+        checks = ["SHA-256", "provenance", "notices"]
+        if "linux-gnu" in build["target"]:
+            if f"glibc {GUI_GLIBC_MINIMUM}" not in guide:
+                raise RuntimeError(f"QUICKSTART-GUI.txt must state the minimum: glibc {GUI_GLIBC_MINIMUM}")
+            checks.append(verify_glibc(binary, build["label"]))
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("IROH_") and not key.lower().endswith("_proxy")}
+        env["NO_PROXY"] = "*"
+        env["PATH"] = str(root)
+        actual = subprocess.check_output([str(binary), "--version"], cwd=root, env=env, text=True).strip()
+        if actual != build["version_output"]:
+            raise RuntimeError("packaged GUI version mismatch")
+        short = subprocess.check_output([str(binary), "-V"], cwd=root, env=env, text=True).strip()
+        if short != f"iroh-toolbox-gui v{build['version']}":
+            raise RuntimeError("packaged GUI short version mismatch")
+        help_text = subprocess.check_output([str(binary), "--help"], cwd=root, env=env, text=True)
+        if "experimental" not in help_text.lower() or "--config" not in help_text:
+            raise RuntimeError("packaged GUI --help missing expected content")
+        bad = subprocess.run([str(binary), "--unknown-flag"], cwd=root, env=env,
+                             capture_output=True, text=True)
+        if bad.returncode == 0:
+            raise RuntimeError("packaged GUI accepted an unknown flag")
+        # The self-test draws the main screen with built-in data: it must not
+        # create or read a machine identity.
+        image, home = root / "self-test.png", root / "unused-home"
+        drawn = subprocess.run([str(binary), "--self-test", str(image)], cwd=root,
+                               env=dict(env, IROH_TOOLBOX_HOME=str(home)), capture_output=True, text=True, timeout=120)
+        if drawn.returncode != 0:
+            raise RuntimeError(f"packaged GUI cannot draw its main screen (exit {drawn.returncode}): "
+                               f"{drawn.stdout}{drawn.stderr}")
+        if home.exists():
+            raise RuntimeError("GUI self-test touched the machine identity directory")
+        width, height, pixels = read_png(image)
+        if (width, height) != GUI_SELF_TEST_SIZE:
+            raise RuntimeError(f"GUI self-test image is {width}x{height}, expected {GUI_SELF_TEST_SIZE}")
+        # Antialiased text alone gives dozens of shades; a blank window gives one.
+        if len(pixels) < 16:
+            raise RuntimeError(f"GUI self-test image is blank or nearly so ({len(pixels)} colors)")
+        checks += ["CLI flags", f"main screen drawn ({width}x{height}, {len(pixels)} colors)"]
+        if archive.suffix == ".zip":
+            checks.append("embedded PE icon")
+        print(f"{archive.name}: {', '.join(checks)} passed ({build['target']})")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gui", action="store_true",
+                        help="Verify experimental iroh-toolbox-gui archive(s)")
     parser.add_argument("archives", nargs="*", type=Path)
     args = parser.parse_args()
-    archives = args.archives or sorted(Path("dist").glob("*.tar.gz")) + sorted(Path("dist").glob("*.zip"))
+    if args.archives:
+        archives = args.archives
+    elif args.gui:
+        archives = sorted(Path("dist").glob("iroh-toolbox-gui-*.tar.gz")) + sorted(Path("dist").glob("iroh-toolbox-gui-*.zip"))
+    else:
+        archives = sorted(Path("dist").glob("*.tar.gz")) + sorted(Path("dist").glob("*.zip"))
     if not archives:
-        parser.error("no archives; run mise run dist first")
+        parser.error("no GUI archives; run mise run gui:dist first" if args.gui else "no archives; run mise run dist first")
     for archive in archives:
-        smoke(archive.resolve(strict=True))
+        resolved = archive.resolve(strict=True)
+        is_gui = args.gui or resolved.name.startswith("iroh-toolbox-gui-")
+        if args.gui and not resolved.name.startswith("iroh-toolbox-gui-"):
+            parser.error(f"--gui archive name must start with iroh-toolbox-gui-: {resolved.name}")
+        if is_gui:
+            smoke_gui(resolved)
+        else:
+            smoke(resolved)
 
 
 if __name__ == "__main__":

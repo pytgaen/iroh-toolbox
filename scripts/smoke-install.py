@@ -103,7 +103,10 @@ def main():
     args = parser.parse_args()
 
     if args.archive is None:
-        found = sorted(Path("dist").glob("iroh-toolbox-*.tar.gz")) + sorted(Path("dist").glob("iroh-toolbox-*.zip"))
+        found = [
+            path for path in sorted(Path("dist").glob("iroh-toolbox-*.tar.gz")) + sorted(Path("dist").glob("iroh-toolbox-*.zip"))
+            if not path.name.startswith("iroh-toolbox-gui-")
+        ]
         if len(found) != 1:
             parser.error("pass the archive to install; run mise run dist first" if not found
                          else f"several archives in dist/: {', '.join(path.name for path in found)}")

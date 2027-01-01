@@ -11,7 +11,7 @@ use std::{
     str::FromStr,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
@@ -411,7 +411,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
                     dir.display()
                 );
             } else if modes_enforced(dir) {
-                bail!(
+                anyhow::bail!(
                     "cannot restrict {}; run: chmod 700 {}",
                     dir.display(),
                     dir.display()
@@ -555,14 +555,100 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Marker error when decrypting a protected identity fails.
+#[derive(Debug)]
+pub(crate) struct WrongPassphrase;
+
+impl fmt::Display for WrongPassphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(WRONG_PASSPHRASE)
+    }
+}
+
+impl std::error::Error for WrongPassphrase {}
+
+/// Marker error when another iroh-toolbox process already serves a slot.
+#[derive(Debug)]
+pub(crate) struct SlotBusy(String);
+
+impl fmt::Display for SlotBusy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SlotBusy {}
+
+/// Process-wide passphrase provider installed once by the desktop app.
+pub(crate) type PassphraseProvider =
+    std::sync::Arc<dyn Fn(bool) -> Result<Zeroizing<String>> + Send + Sync>;
+
+static LAST_PASSPHRASE_WRONG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static PASSPHRASE_PROVIDER: std::sync::Mutex<Option<PassphraseProvider>> =
+    std::sync::Mutex::new(None);
+
+/// Installs the process-wide passphrase provider used outside terminal mode.
+pub(crate) fn set_passphrase_provider(provider: PassphraseProvider) {
+    *PASSPHRASE_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(provider);
+}
+
+/// Installs a default cancelling passphrase provider if none has been registered
+/// yet, so app processes never fall back to `/dev/tty` or install signal handlers.
+pub(crate) fn ensure_app_passphrase_provider(provider: PassphraseProvider) {
+    let mut slot = PASSPHRASE_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(provider);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_passphrase_provider() {
+    *PASSPHRASE_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_PASSPHRASE_WRONG.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_decrypted_cache() {
+    *DECRYPTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_PASSPHRASE_WRONG.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn app_passphrase_provider() -> Option<PassphraseProvider> {
+    PASSPHRASE_PROVIDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Passphrases scripted by unit tests, which have no terminal.
 #[cfg(test)]
 pub(crate) static TEST_PASSPHRASES: std::sync::Mutex<Vec<&'static str>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Asks for a passphrase: through the active job UI, the app provider, or the terminal.
+fn ask_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
+    // Said once: a later prompt does not repeat it after this one is cancelled.
+    let wrong_before = LAST_PASSPHRASE_WRONG.swap(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(crate::ui::Ui::App(app)) = crate::ui::current_job_ui() {
+        return app.ask_passphrase_blocking(wrong_before);
+    }
+    if let Some(provider) = app_passphrase_provider() {
+        return provider(wrong_before);
+    }
+    ask_terminal_passphrase(prompt)
+}
+
 /// Asks for a passphrase on the terminal, echo off.
 #[cfg(not(test))]
-fn ask_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
+fn ask_terminal_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
     // The controlling terminal, not standard input: `tar c . | iroh-toolbox pipe
     // serve` has a pipe on stdin.
     crate::target::read_secret(prompt).map_err(|error| {
@@ -576,7 +662,7 @@ fn ask_passphrase(prompt: &str) -> Result<Zeroizing<String>> {
 
 /// Unit tests have no terminal: they script the answers.
 #[cfg(test)]
-fn ask_passphrase(_prompt: &str) -> Result<Zeroizing<String>> {
+fn ask_terminal_passphrase(_prompt: &str) -> Result<Zeroizing<String>> {
     let mut scripted = TEST_PASSPHRASES.lock().unwrap_or_else(|e| e.into_inner());
     ensure!(!scripted.is_empty(), NO_TERMINAL);
     Ok(Zeroizing::new(scripted.remove(0).to_owned()))
@@ -814,7 +900,11 @@ impl Identity {
                         },
                     )
                     .map(Zeroizing::new)
-                    .map_err(|_| anyhow::anyhow!(WRONG_PASSPHRASE))?;
+                    .map_err(|_| {
+                        LAST_PASSPHRASE_WRONG.store(true, std::sync::atomic::Ordering::Relaxed);
+                        anyhow::Error::new(WrongPassphrase)
+                    })?;
+                LAST_PASSPHRASE_WRONG.store(false, std::sync::atomic::Ordering::Relaxed);
                 let seed: Zeroizing<[u8; 32]> =
                     Zeroizing::new(plain.as_slice().try_into().map_err(|_| invalid())?);
                 Ok((
@@ -1018,11 +1108,9 @@ pub fn lock_slot(slot: &str) -> Result<SlotLock> {
     let file = open_lock_file(&path)?;
     match file.try_lock() {
         Ok(()) => Ok(SlotLock { _file: file }),
-        Err(fs::TryLockError::WouldBlock) => {
-            bail!(
-                "slot \"{slot}\" is already served by another iroh-toolbox process on this machine"
-            )
-        }
+        Err(fs::TryLockError::WouldBlock) => Err(anyhow::Error::new(SlotBusy(format!(
+            "slot \"{slot}\" is already served by another iroh-toolbox process on this machine"
+        )))),
         Err(fs::TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("cannot lock {}", path.display()))
         }

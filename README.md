@@ -94,6 +94,13 @@ Each archive contains the executable, an offline quick start, build provenance
 and licenses. See [installation](docs/guides/installation.md#release-archives)
 for verification and PATH setup.
 
+> [!NOTE]
+> Tagged releases also publish **experimental** desktop app archives
+> (`iroh-toolbox-gui` for Linux with glibc 2.28 or newer, macOS 13 or later on
+> Apple silicon, and Windows). The GUI is experimental and **may be removed in a
+> future release**; the install scripts install only the command-line tool. See
+> the [desktop app guide](docs/guides/desktop-app.md).
+
 ### Build from source
 
 With Rust 1.99 or newer ([rustup](https://rustup.rs/)) and your platform's
@@ -306,7 +313,7 @@ and forward WebSocket registration with its authorization header. The
 | --- | --- |
 | [Installation](docs/guides/installation.md) · [Quick start](docs/guides/quick-start.md) | [CLI reference](docs/reference/cli.md) · [Configuration](docs/reference/configuration.md) |
 | [Files](docs/guides/files.md) · [Chat](docs/guides/chat.md) · [Streams](docs/guides/streams.md) · [Tunnels](docs/guides/tunnels.md) | [Security model](docs/reference/security.md) · [Compatibility & limits](docs/reference/compatibility.md) |
-| [Diagnostics & benchmarks](docs/guides/diagnostics.md) | [Connection paths](docs/reference/connection-paths.md) · [Troubleshooting](docs/reference/troubleshooting.md) |
+| [Diagnostics & benchmarks](docs/guides/diagnostics.md) · [Desktop app (experimental)](docs/guides/desktop-app.md) | [Connection paths](docs/reference/connection-paths.md) · [Troubleshooting](docs/reference/troubleshooting.md) |
 
 Browse the documentation at <https://pytgaen.github.io/iroh-toolbox/>, with
 search, light/dark themes, and copyable examples.

@@ -1,6 +1,6 @@
 //! Shell completion.
 //!
-//! `iroh-toolbox completions SHELL` prints a script that the shell's profile
+//! `iroh-toolbox setup completion SHELL` prints a script that the shell's profile
 //! loads. On each Tab the script runs this executable again with [`VAR`] set,
 //! and [`answer`] prints the candidates: they follow the installed version and
 //! include the paired machines, which a generated script could not know.

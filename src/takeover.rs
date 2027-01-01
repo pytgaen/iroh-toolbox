@@ -45,6 +45,8 @@ use tracing_subscriber::{
     registry::LookupSpan,
 };
 
+use crate::{app::Warning, ui::Ui};
+
 /// The span a slot endpoint is bound in; its `watch` field names the [`Watch`].
 const SPAN: &str = "slot-endpoint";
 /// iroh's relay transport: its spans lead from the endpoint to the relay
@@ -67,6 +69,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub struct Watch {
     id: u64,
     slot: String,
+    ui: Ui,
     /// Another registration of the slot key is active at the relay.
     displaced: AtomicBool,
     /// The slot's DNS record is not the one this server publishes.
@@ -75,11 +78,12 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn new(slot: &str) -> Arc<Self> {
+    pub fn new(slot: &str, ui: Ui) -> Arc<Self> {
         install();
         let watch = Arc::new(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             slot: slot.to_owned(),
+            ui,
             displaced: AtomicBool::new(false),
             replaced: AtomicBool::new(false),
             task: Mutex::new(None),
@@ -117,6 +121,9 @@ impl Watch {
                 self.slot
             );
             remedy();
+            self.ui.warning(Warning::AddressTaken {
+                slot: self.slot.clone(),
+            });
         }
     }
 
@@ -126,6 +133,11 @@ impl Watch {
                 "note: slot {} is reachable through the relay again",
                 self.slot
             );
+            if !self.replaced.load(Ordering::Relaxed) {
+                self.ui.warning(Warning::AddressRestored {
+                    slot: self.slot.clone(),
+                });
+            }
         }
     }
 
@@ -136,6 +148,9 @@ impl Watch {
                 self.slot
             );
             remedy();
+            self.ui.warning(Warning::AddressTaken {
+                slot: self.slot.clone(),
+            });
         }
     }
 
@@ -145,6 +160,11 @@ impl Watch {
                 "note: slot {}'s address record points to this server again",
                 self.slot
             );
+            if !self.displaced.load(Ordering::Relaxed) {
+                self.ui.warning(Warning::AddressRestored {
+                    slot: self.slot.clone(),
+                });
+            }
         }
     }
 }
@@ -415,7 +435,10 @@ mod tests {
     #[test]
     fn a_relay_status_reaches_the_slot_whose_endpoint_logged_it() {
         with_layer(|| {
-            let (web, ssh) = (Watch::new("web"), Watch::new("ssh"));
+            let (web, ssh) = (
+                Watch::new("web", Ui::Terminal),
+                Watch::new("ssh", Ui::Terminal),
+            );
             relay_logs(Some(&web), DISPLACED_STATUS);
             assert!(web.displaced.load(Ordering::Relaxed));
             assert!(!ssh.displaced.load(Ordering::Relaxed));
@@ -427,7 +450,7 @@ mod tests {
     #[test]
     fn other_logs_and_endpoints_change_nothing() {
         with_layer(|| {
-            let web = Watch::new("web");
+            let web = Watch::new("web", Ui::Terminal);
             // Another status, an endpoint that is not a slot, another target.
             relay_logs(
                 Some(&web),
@@ -440,7 +463,7 @@ mod tests {
             }
             assert!(!web.displaced.load(Ordering::Relaxed));
             // A dropped watch (an exiting server) is silent.
-            let gone = Watch::new("gone");
+            let gone = Watch::new("gone", Ui::Terminal);
             let span = gone.span();
             drop(gone);
             let _slot = span.entered();

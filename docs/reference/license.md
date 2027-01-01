@@ -11,6 +11,10 @@ created by the Electronic Frontier Foundation and licensed under
 embedded unmodified in `src/eff_large_wordlist.txt`; the attribution is recorded
 in `NOTICE`, which every release archive includes as `NOTICE.txt`.
 
+Archives of the experimental desktop app also include `THIRD-PARTY.txt`, with
+the notices and licenses of the Rune toolkit (MIT) and the Inter fonts (SIL Open
+Font License 1.1).
+
 The complete Apache license follows.
 
 ```text

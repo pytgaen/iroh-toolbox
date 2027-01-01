@@ -95,6 +95,9 @@ you added one.
 
 ## Shell completion
 
+If you enabled completion in 0.4.0, replace `iroh-toolbox completions` with
+`iroh-toolbox setup completion` in your shell's profile.
+
 The Tab key can complete commands, options, paths and the names of your paired
 machines: `peer:NAME` where a command connects to one, and the names taken by
 `--allow`, `peers rename` and `peers rm`. Add one line to your shell's profile,
@@ -102,24 +105,24 @@ then open a new terminal:
 
 ```bash
 # Bash: ~/.bashrc
-source <(iroh-toolbox completions bash)
+source <(iroh-toolbox setup completion bash)
 # Bash 3.2, the version included in macOS: ~/.bash_profile
-eval "$(iroh-toolbox completions bash)"
+eval "$(iroh-toolbox setup completion bash)"
 ```
 
 ```zsh
 # Zsh: ~/.zshrc, after compinit
-source <(iroh-toolbox completions zsh)
+source <(iroh-toolbox setup completion zsh)
 ```
 
 ```fish
 # Fish: ~/.config/fish/config.fish
-iroh-toolbox completions fish | source
+iroh-toolbox setup completion fish | source
 ```
 
 ```powershell
 # PowerShell: the file named by $PROFILE
-iroh-toolbox completions powershell | Out-String | Invoke-Expression
+iroh-toolbox setup completion powershell | Out-String | Invoke-Expression
 ```
 
 If Zsh reports `command not found: compdef`, add the line
@@ -172,7 +175,7 @@ On macOS, check the archive's entry in the manifest with `shasum`, then
 install it the same way:
 
 ```sh
-grep aarch64-apple-darwin.tar.gz iroh-toolbox-vX.Y.Z-sha256sums.txt | shasum -a 256 --check
+grep iroh-toolbox-vX.Y.Z-aarch64-apple-darwin.tar.gz iroh-toolbox-vX.Y.Z-sha256sums.txt | shasum -a 256 --check
 tar -xzf iroh-toolbox-vX.Y.Z-aarch64-apple-darwin.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 ./iroh-toolbox "$HOME/.local/bin/iroh-toolbox"
@@ -219,6 +222,30 @@ proves that GitHub Actions built the file from this repository. With the
 gh attestation verify iroh-toolbox-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz \
   --repo pytgaen/iroh-toolbox
 ```
+
+### Experimental desktop app archives
+
+!!! warning "Experimental — may be removed"
+    `iroh-toolbox-gui` is **experimental** and **may be removed in a future
+    release**. The install scripts (`install.sh` and `install.ps1`) install
+    only the command-line tool (`iroh-toolbox`).
+
+Tagged releases also include experimental `iroh-toolbox-gui` archives listed in
+the same `iroh-toolbox-vX.Y.Z-sha256sums.txt` manifest and build provenance
+attestations. A desktop app archive that fails its checks is left out, and the
+release notes say so:
+
+| Platform | Experimental GUI archive |
+| --- | --- |
+| Linux x86_64 (glibc 2.28 or newer) | `iroh-toolbox-gui-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS arm64 (Apple silicon, macOS 13+) | `iroh-toolbox-gui-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
+| Windows x86_64 | `iroh-toolbox-gui-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+
+The command-line archives have wider support: any Linux x86_64, whatever its C
+library, and macOS 11 or later. See the [desktop app guide](desktop-app.md) for
+Linux runtime library requirements (`libxkbcommon`; `libwayland-client` on
+Wayland; `libxcb` and `libxkbcommon-x11` on X11; an XDG desktop portal), macOS
+quarantine handling and source builds.
 
 ## Build from source
 

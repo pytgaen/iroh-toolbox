@@ -1,0 +1,74 @@
+iroh-toolbox-gui (EXPERIMENTAL) - desktop window for iroh-toolbox
+
+WARNING: This desktop app is experimental. Its interface, packaging and
+availability may change substantially, and iroh-toolbox-gui may be removed in
+a future release. The command-line tool (iroh-toolbox) remains the primary
+supported interface.
+
+This archive contains the iroh-toolbox-gui executable, the project Apache-2.0
+license, NOTICE.txt (attribution of the EFF word list used for codes),
+THIRD-PARTY.txt (notices and licenses of the Rune toolkit and Inter fonts) and
+BUILD.json with version, target, source commit, full version output,
+dirty-checkout status and executable SHA-256.
+A -dev archive is a local development build, not a published release.
+
+VERIFY AND RUN
+Download the archive and the release's iroh-toolbox-<label>-sha256sums.txt
+manifest from the same release. Verify before extracting. On Linux:
+  sha256sum --check --ignore-missing iroh-toolbox-<label>-sha256sums.txt
+On macOS:
+  grep iroh-toolbox-gui-<label>-aarch64-apple-darwin.tar.gz iroh-toolbox-<label>-sha256sums.txt | shasum -a 256 -c
+On Windows PowerShell:
+  Get-FileHash .\iroh-toolbox-gui-<label>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Compare all 64 hexadecimal characters with the archive's entry in the manifest.
+A local -dev build comes with a .sha256 file next to its archive instead.
+
+Extract the archive and run the executable:
+- Linux (x86_64, glibc 2.28 or newer): requires libxkbcommon, plus
+  libwayland-client on Wayland, or libxcb and libxkbcommon-x11 on X11 (Debian
+  and Ubuntu package: libxkbcommon-x11-0), and an XDG desktop portal for native
+  file/folder dialogs.
+  ./iroh-toolbox-gui
+- macOS (Apple silicon, macOS 13+): not notarized by Apple. If macOS refuses
+  to open a copy downloaded with a browser, remove the quarantine mark first:
+  xattr -d com.apple.quarantine ./iroh-toolbox-gui
+  ./iroh-toolbox-gui
+- Windows (x86_64): double-click iroh-toolbox-gui.exe (compiled with the
+  Windows GUI subsystem so no background console window opens).
+
+OPTIONS
+  iroh-toolbox-gui --config FILE   Use a specific iroh-toolbox TOML config
+  iroh-toolbox-gui --version       Show version, status and build provenance
+  iroh-toolbox-gui --help          Show usage summary
+
+On Windows, release builds use the Windows GUI subsystem so no console window
+opens; pipe output (e.g. .\iroh-toolbox-gui.exe --version | Out-Host in
+PowerShell) to view --version or --help in an interactive shell.
+
+Without custom configuration, iroh-toolbox-gui uses iroh's public relays and
+shares the exact same identity, peer book and TOML configuration as the
+iroh-toolbox command line. It also reads IROH_TOOLBOX_CONFIG,
+IROH_TOOLBOX_RELAY, IROH_TOOLBOX_TOKEN and IROH_TOOLBOX_TIMEOUT.
+
+WORKFLOWS
+- Chat opens first. Open for paired machines without a code, create a
+  one-time code to invite a guest, or join an existing chat. Messages stay
+  in memory. You can offer a file or folder during the chat.
+- Files has Send, Receive and Share. Select the item and recipient before
+  clicking Create code or Send to NAME. Receive lets you enter a code, fetch
+  a shared item or allow incoming files from paired machines (off at launch).
+  Share allows one download or repeated downloads until you stop sharing.
+- Machines lets you pair, rename and remove machines. To pair, exchange six
+  code words and confirm the six-digit numbers on both machines.
+- Diag lets you check the relay and test a paired machine. Turn on Ping
+  server or Bench server on the machine being tested. Select it on the
+  client and click Ping or Bench. The client can leave both servers off.
+- Open Transfers from any tab to see progress and completed transfers.
+
+LIMITS
+The spake2 crate has not been independently audited. Transfers use temporary
+disk space and require destination hard links (e.g. ext4, APFS or NTFS). Empty
+directories, timestamps and permissions are not preserved. Tunnels, pipes,
+--no-verify, custom --max-bytes, custom slots/ports and key-management commands
+(id protect, id unprotect, id rotate) remain command-line workflows in
+iroh-toolbox.

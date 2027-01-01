@@ -12,7 +12,15 @@ mise run build
 mise run test
 mise run lint
 mise run outdated
+mise run gui:test   # experimental desktop app, separate crate in gui/
+mise run gui:lint
 ```
+
+`test` and `lint` do not build the desktop app, which uses `iroh_toolbox::app`:
+run the `gui:` tasks too when `gui/`, `src/` or a lock file changes. The first
+build takes several gigabytes in `gui/target/`. `gui:lint` also checks that both
+lock files resolve shared dependencies to the same versions, so update them
+together.
 
 `lint` includes `cargo deny` checks for advisories, removed crate versions,
 licenses, and dependency sources. Direct dependency updates are reviewed through
@@ -34,6 +42,7 @@ export IROH_TEST_RELAY_BINARY="$PWD/target/test-relay/bin/iroh-relay"
 mise run test:relay
 mise run test:pairing
 mise run test:slots
+mise run test:app
 mise run test:pty   # Unix only; also needs IROH_TEST_RELAY_BINARY
 ```
 
@@ -115,19 +124,23 @@ The detailed procedure is in the
 [release workflow](https://github.com/pytgaen/iroh-toolbox/blob/main/notes/release-workflow.md).
 
 1. Before opening the PR, run `mise run outdated`, `mise run lint`,
-   `mise run test`, `mise run lint:msrv`, the documentation checks when docs
-   change, and the relay, pairing, slot and terminal scenarios above.
+   `mise run test`, `mise run lint:msrv`, `mise run gui:lint`,
+   `mise run gui:test`, the documentation checks when docs change, and the
+   relay, pairing, slot, application interface and terminal scenarios above.
 2. After green CI and the squash merge, prepare the release on a
    `release/X.Y.Z` branch from an up-to-date `main`. Run `mise run outdated` again; record any deferred dependency update
    and its reason in the draft.
-3. Set `Cargo.toml` to `X.Y.Z` (already the case for `0.1.0`), regenerate
-   `Cargo.lock` with `mise exec -- cargo build`, and run
-   `mise exec -- cargo test --locked --all-features --bin iroh-toolbox`.
+3. Set `Cargo.toml` and `gui/Cargo.toml` to `X.Y.Z` (already the case for
+   `0.1.0`), regenerate `Cargo.lock` with `mise exec -- cargo build` and
+   `gui/Cargo.lock` with `mise exec -- cargo check --manifest-path gui/Cargo.toml`,
+   and run `mise exec -- cargo test --locked --all-features --lib` plus
+   `mise run gui:test`.
 4. Date the draft, move its section into `CHANGELOG.md` above older entries, and
    delete the draft. `python scripts/release-notes.py vX.Y.Z` must pass
    **without `--draft`**.
-5. Commit only `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` and the draft deletion,
-   with the subject `chore(release): X.Y.Z`, and open a PR with that title.
+5. Commit only `Cargo.toml`, `Cargo.lock`, `gui/Cargo.toml`, `gui/Cargo.lock`,
+   `CHANGELOG.md` and the draft deletion, with the subject
+   `chore(release): X.Y.Z`, and open a PR with that title.
    Opening the PR starts CI, and the maintainer merges it only after a
    successful run on its head commit.
 6. On the updated `main`, create a signed annotated tag on the squash commit
@@ -150,6 +163,14 @@ executable's `--version`, then runs the extracted archive through a folder
 transfer with a one-use code, collision refusal and two HTTP requests through a
 tunnel between two paired machines before uploading it. Only the
 publication job can write repository contents.
+
+The archives of the experimental desktop app are built by a separate workflow,
+`.github/workflows/gui.yml`. They also include `THIRD-PARTY.txt`, and their check
+draws the main screen without a display. A failure there does not block a
+command-line release: the archives that failed are left out, with a warning in
+the run and in the release notes. `mise run gui:dist` followed by
+`mise run gui:smoke` runs the same check locally. A Linux build made that way
+needs a glibc as recent as your system's, which the check reports.
 
 Run `mise run dist` followed by `mise run dist:smoke` to build a host-platform
 `-dev` archive and run the same check locally, outside the checkout and with

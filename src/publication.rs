@@ -33,6 +33,10 @@ pub struct Existing {
 }
 
 impl Existing {
+    pub fn output(&self) -> &Path {
+        &self.output
+    }
+
     pub fn is_empty(&self) -> bool {
         self.replaced.is_empty() && self.merged.is_empty()
     }

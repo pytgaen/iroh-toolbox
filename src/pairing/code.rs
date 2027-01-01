@@ -50,7 +50,7 @@ pub(super) struct Code {
 }
 
 pub(super) fn parse_code(value: &str) -> Result<Code> {
-    let value = value.trim().to_lowercase();
+    let value = Zeroizing::new(value.trim().to_lowercase());
     let parts: Vec<&str> = value
         .split(|c: char| c == '-' || c.is_whitespace())
         .filter(|word| !word.is_empty())

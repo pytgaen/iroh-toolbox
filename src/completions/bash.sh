@@ -1,5 +1,5 @@
 # iroh-toolbox completion for Bash. Load it from ~/.bashrc:
-#   source <(iroh-toolbox completions bash)
+#   source <(iroh-toolbox setup completion bash)
 _iroh_toolbox_complete() {
     local line=${COMP_LINE:0:COMP_POINT}
     local i word gap before quoted="" candidate escaped candidates

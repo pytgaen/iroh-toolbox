@@ -18,6 +18,7 @@ nav = [
     { "Private relays" = "guides/private-relay.md" },
   ] },
   { "Guides" = [
+    { "Desktop app (experimental)" = "guides/desktop-app.md" },
     { "File transfers" = "guides/files.md" },
     { "Chat & file offers" = "guides/chat.md" },
     { "Binary streams" = "guides/streams.md" },

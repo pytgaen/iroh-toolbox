@@ -82,8 +82,12 @@ run = "cargo test --locked --test native_cli slots:: -- --ignored --test-threads
 description = "Require IROH_TEST_RELAY_BINARY; exercise code pairing, files, chat and 6-digit confirmation through a local relay"
 run = [
   "cargo test --locked --test native_cli pairing:: -- --ignored --test-threads=1 --nocapture",
-  "cargo test --locked --bin iroh-toolbox -- --ignored --exact --nocapture pairing::session::tests::rendezvous_exposes_no_direct_address_to_a_stranger pairing::session::tests::joiner_exposes_no_direct_address_to_a_squatter",
+  "cargo test --locked --lib -- --ignored --exact --nocapture pairing::session::tests::rendezvous_exposes_no_direct_address_to_a_stranger pairing::session::tests::joiner_exposes_no_direct_address_to_a_squatter",
 ]
+
+[tasks."test:app"]
+description = "Require IROH_TEST_RELAY_BINARY; exercise the application interface used by the desktop app, alone and facing the command line, through a local relay"
+run = "cargo test --locked --test app_api -- --ignored --test-threads=1 --nocapture"
 
 [tasks."test:pty"]
 description = "Require IROH_TEST_RELAY_BINARY, Python and Unix PTYs; exercise the chat line editor, the --auto-cmd form, file replacement confirmation and Bash completion on real terminals"
@@ -102,12 +106,16 @@ description = "Check all targets with the minimum Rust version declared in Cargo
 run = '''python -c "import subprocess, sys, tomllib; from pathlib import Path; rust_min = tomllib.loads(Path('Cargo.toml').read_text())['package']['rust-version']; sys.exit(subprocess.call(['cargo', '+' + rust_min, 'check', '--locked', '--all-targets', '--all-features']))"'''
 
 [tasks.outdated]
-description = "Check for updates to direct dependencies"
-run = "cargo outdated --root-deps-only --exit-code 1"
+description = "Check for updates to direct dependencies of the command line and the desktop app"
+# Reports both even when the first one has updates.
+run = '''python -c "import subprocess, sys; sys.exit(max([subprocess.call(['cargo', 'outdated', '--root-deps-only', '--exit-code', '1', '--manifest-path', path]) for path in ('Cargo.toml', 'gui/Cargo.toml')]))"'''
 
 [tasks.audit]
-description = "Check dependency advisories, licenses and sources"
-run = "cargo deny --locked --all-features check advisories licenses sources"
+description = "Check dependency advisories, licenses and sources of the command line and the desktop app"
+run = [
+  "cargo deny --locked --all-features check advisories licenses sources",
+  "cargo deny --manifest-path gui/Cargo.toml --locked check advisories licenses sources",
+]
 
 [tasks."docs:build"]
 description = "Build the Zensical documentation with strict validation"
@@ -121,3 +129,69 @@ run = "uvx --with-requirements docs/requirements.txt zensical serve"
 description = "Regenerate the CLI reference from the compiled command"
 depends = ["build"]
 run = "python scripts/generate-cli-reference.py"
+
+[tasks."gui:run"]
+description = "Build and run the experimental desktop app"
+dir = "gui"
+run = "cargo run --locked"
+
+[tasks."gui:release"]
+description = "Build the experimental desktop app release binary"
+dir = "gui"
+run = "cargo build --locked --release"
+
+[tasks."gui:dist"]
+description = "Package the native experimental GUI release binary, offline guide and SHA-256 (local -dev archive)"
+depends = ["gui:release"]
+run = "python scripts/package-release.py --gui"
+
+[tasks."gui:smoke"]
+description = "Verify the GUI archives in dist/: checksum, notices, glibc baseline, flags and a drawn main screen"
+run = "python scripts/smoke-archive.py --gui"
+
+[tasks."gui:test"]
+description = "Run desktop app tests (including headless view and contrast checks)"
+dir = "gui"
+run = "cargo test --locked"
+
+[tasks."gui:lint"]
+description = "Check desktop app lock file, formatting, warnings, advisories, licenses and sources"
+dir = "gui"
+run = [
+  "python ../scripts/check-locks.py",
+  "cargo fmt --all --check",
+  "cargo clippy --locked --all-targets -- -D warnings",
+  "cargo deny --locked check advisories licenses sources",
+]
+
+[tasks."gui:snap"]
+description = "Render headless PNG snapshots of the desktop app into gui/target/snaps"
+dir = "gui"
+run = [
+  "mkdir -p target/snaps",
+  "cargo build --locked",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/main-dark.png --scene main-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/main-light.png --scene main-light --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/join-dark.png --scene join-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/files-dark.png --scene files-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/share-dark.png --scene share-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/fetch-dark.png --scene fetch-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/machines-dark.png --scene machines-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/diag-dark.png --scene diag-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/reminder-dark.png --scene reminder-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/empty-dark.png --scene empty-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/empty-light.png --scene empty-light --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/passphrase-dark.png --scene passphrase-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/passphrase-light.png --scene passphrase-light --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/send-code-dark.png --scene send-code-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/receive-code-dark.png --scene receive-code-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/number-dark.png --scene number-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/replace-dark.png --scene replace-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/inbox-dark.png --scene inbox-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/takeover-dark.png --scene takeover-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/remove-peer-dark.png --scene remove-peer-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/quit-dark.png --scene quit-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/chat-dark.png --scene chat-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/diagnostics-dark.png --scene diagnostics-dark --settle --size 720x560 --scale 2",
+  "target/debug/iroh-toolbox-gui --snap target/snaps/error-dark.png --scene error-dark --settle --size 720x560 --scale 2",
+]

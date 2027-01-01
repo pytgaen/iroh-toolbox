@@ -13,39 +13,95 @@ use zeroize::Zeroizing;
 use super::{
     ALPN, CONFIRM_ATTEMPTS, Options, Pending,
     code::{MAX_WORDS, MIN_WORDS, RENDEZVOUS_WORDS, generate_code, parse_code, rendezvous_key},
-    diagnostics::{Attempts, failure_reason, timed_out_message, timeout_reason, watch_publication},
-    frame::{Channel, Frame},
+    diagnostics::{
+        Attempts, NoAnswer, failure_reason, timed_out_message, timeout_reason, watch_publication,
+    },
+    frame::{Channel, Frame, Interrupted, NumberCancelled, PeerClosed},
     handshake::{
         Confirm, Numbers, Purpose, Terms, host_session, join_session, run_host, run_joiner,
     },
-    record::{Choices, Held, Local, Outcome, STORED, host_pair, join_pair, pair_terms},
+    record::{
+        Choices, Held, Local, NameProblem, Outcome, STORED, host_pair, join_pair, pair_terms,
+    },
 };
-use crate::{config::Settings, network, peers::PeerBook, progress::Progress};
+use crate::{app::Step, config::Settings, network, peers::PeerBook, progress::Progress, ui::Ui};
 
-fn terminal_confirm() -> Confirm {
-    Box::new(|numbers| Box::pin(terminal_numbers(numbers)))
+/// Marker context when nobody used a code before its deadline.
+#[derive(Debug)]
+pub(crate) struct CodeExpired;
+
+impl std::fmt::Display for CodeExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PAIRING_TIMED_OUT)
+    }
+}
+
+impl std::error::Error for CodeExpired {}
+
+const PAIRING_TIMED_OUT: &str = "pairing timed out; create a new code";
+
+fn confirm_for(ui: Ui) -> Confirm {
+    Box::new(move |numbers, ended| {
+        Box::pin(async move {
+            // The terminal keeps its blocking prompt until it is answered.
+            if ui.is_terminal() {
+                return confirm_numbers(ui, numbers).await;
+            }
+            tokio::select! {
+                confirmed = confirm_numbers(ui, numbers) => confirmed,
+                () = ended => Err(PeerClosed.into()),
+            }
+        })
+    })
 }
 
 /// Nothing is accepted without the other machine's number: a person cannot
 /// confirm without exchanging numbers with the other person.
-async fn terminal_numbers(numbers: Numbers) -> Result<bool> {
-    note!("Your confirmation number: {}", numbers.mine);
-    note!("Read it aloud to the other person, and type the number they read to you.");
+/// `numbers.theirs` never leaves this function.
+async fn confirm_numbers(ui: Ui, numbers: Numbers) -> Result<bool> {
+    if ui.is_terminal() {
+        note!("Your confirmation number: {}", numbers.mine.as_str());
+        note!("Read it aloud to the other person, and type the number they read to you.");
+    }
     for attempt in 1..=CONFIRM_ATTEMPTS {
-        let answer = read_answer("Their confirmation number (empty to cancel): ".into()).await?;
-        let Some(answer) = answer.filter(|answer| !answer.is_empty()) else {
-            return Ok(false);
+        let answer = if let Some(app) = ui.app() {
+            app.ask_number(numbers.mine.to_string(), CONFIRM_ATTEMPTS - attempt + 1)
+                .await?
+        } else {
+            read_answer("Their confirmation number (empty to cancel): ".into()).await?
+        };
+        let Some(answer) = answer.filter(|answer| !answer.trim().is_empty()) else {
+            if ui.is_terminal() {
+                return Ok(false);
+            }
+            return Err(NumberCancelled.into());
         };
         if same_number(&answer, &numbers.theirs) {
             return Ok(true);
         }
-        match CONFIRM_ATTEMPTS - attempt {
-            0 => note!("Wrong confirmation number {CONFIRM_ATTEMPTS} times."),
-            1 => note!("This is not the number the other machine shows; 1 attempt left."),
-            left => note!("This is not the number the other machine shows; {left} attempts left."),
+        if ui.is_terminal() {
+            match CONFIRM_ATTEMPTS - attempt {
+                0 => note!("Wrong confirmation number {CONFIRM_ATTEMPTS} times."),
+                1 => note!("This is not the number the other machine shows; 1 attempt left."),
+                left => {
+                    note!("This is not the number the other machine shows; {left} attempts left.")
+                }
+            }
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+pub(crate) async fn confirm_for_test(ui: Ui, mine: &str, theirs: &str) -> Result<bool> {
+    confirm_numbers(
+        ui,
+        Numbers {
+            mine: Zeroizing::new(mine.to_owned()),
+            theirs: Zeroizing::new(theirs.to_owned()),
+        },
+    )
+    .await
 }
 
 /// Compares a typed number, spaces ignored, in constant time.
@@ -72,16 +128,38 @@ fn same_number(typed: &str, expected: &str) -> bool {
 /// A new code with its registered rendezvous endpoint, ready to serve one pairing.
 pub struct Rendezvous {
     ep: Endpoint,
-    code: String,
+    code: Zeroizing<String>,
     password: Zeroizing<String>,
     deadline: Instant,
+}
+
+impl Rendezvous {
+    pub(crate) fn endpoint(&self) -> Endpoint {
+        self.ep.clone()
+    }
+
+    pub(crate) async fn close(self) {
+        self.ep.close().await;
+    }
+
+    /// A code served by `ep` until `deadline`, without a relay.
+    #[cfg(test)]
+    pub(crate) fn for_test(ep: Endpoint, deadline: Instant) -> Self {
+        Self {
+            ep,
+            code: Zeroizing::new("abacus-abdomen-abdominal-abide-abiding-ability".into()),
+            password: Zeroizing::new("abide-abiding-ability".into()),
+            deadline,
+        }
+    }
 }
 
 /// Creates a code and registers its rendezvous endpoint. Callers run it
 /// concurrently with their main endpoint: both registrations take a relay round trip.
 pub async fn open(settings: &Settings, options: &Options, words: usize) -> Result<Rendezvous> {
+    settings.ui.check_stopped()?;
     let deadline = options.deadline();
-    let code = generate_code(words.clamp(MIN_WORDS, MAX_WORDS))?;
+    let code = Zeroizing::new(generate_code(words.clamp(MIN_WORDS, MAX_WORDS))?);
     let parsed = parse_code(&code)?;
     let ep = timeout_at(
         deadline,
@@ -136,8 +214,13 @@ async fn serve_one<T>(
         password,
         deadline,
     } = rendezvous;
-    network::share(settings, &code, false)?;
-    hint(&code);
+    if settings.ui.is_terminal() {
+        network::share(settings, &code, false)?;
+        hint(&code);
+    } else {
+        settings.ui.code(code);
+    }
+    progress.app_step(Step::WaitingForPeer);
     progress.step(
         "waiting for the other machine (keep the code private)",
         None,
@@ -152,40 +235,55 @@ async fn serve_one<T>(
         "pairing: rendezvous endpoint {} registered{relay}",
         ep.id().fmt_short()
     );
-    let result = timeout_at(deadline, async {
-        // Connections that never send a Hello do not consume the code; the
-        // first started key exchange does, whatever its outcome. Attempts run
-        // concurrently under the short handshake deadline, so a silent
-        // connection cannot delay the real joiner.
-        // The DNS read-back only reports: it ends with the accept.
-        let accepted = tokio::select! {
-            accepted = network::accept_first(&ep, settings.timeout, "pairing", read_hello) => accepted,
-            never = async {
-                if network::public_relays(settings) {
-                    watch_publication(&ep).await
-                } else {
-                    std::future::pending().await
-                }
-            } => match never {},
-        };
-        let (conn, channel, hello) = accepted.context("pairing endpoint closed")?;
-        let outcome = run(Arrival {
-            conn: conn.clone(),
-            local: ep.id(),
-            channel,
-            hello,
-            password,
+    let mut arrived = false;
+    let work = async {
+        let served = timeout_at(deadline, async {
+            // Connections that never send a Hello do not consume the code; the
+            // first started key exchange does, whatever its outcome. Attempts run
+            // concurrently under the short handshake deadline, so a silent
+            // connection cannot delay the real joiner.
+            // The DNS read-back only reports: it ends with the accept.
+            let accepted = tokio::select! {
+                accepted = network::accept_first(&ep, settings.timeout, "pairing", read_hello) => accepted,
+                never = async {
+                    if network::public_relays(settings) {
+                        watch_publication(&ep, settings.ui.clone()).await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => match never {},
+            };
+            let (conn, channel, hello) = accepted.context("pairing endpoint closed")?;
+            arrived = true;
+            progress.app_step(Step::CheckingCode);
+            let run_future = run(Arrival {
+                conn: conn.clone(),
+                local: ep.id(),
+                channel,
+                hello,
+                password,
+            });
+            let outcome = tokio::select! {
+                outcome = run_future => outcome,
+                () = settings.ui.stopped() => Err(crate::ui::Stopped.into()),
+            };
+            conn.close(
+                if outcome.is_ok() { success_code } else { 1u32 }.into(),
+                b"pairing finished",
+            );
+            outcome
         })
         .await;
-        conn.close(
-            if outcome.is_ok() { success_code } else { 1u32 }.into(),
-            b"pairing finished",
-        );
-        outcome
-    })
-    .await
-    .context("pairing timed out; create a new code")
-    .and_then(|result| result);
+        match served {
+            Ok(outcome) => outcome,
+            Err(elapsed) if arrived => Err(elapsed).context(Interrupted(PAIRING_TIMED_OUT)),
+            Err(elapsed) => Err(elapsed).context(CodeExpired),
+        }
+    };
+    let result = tokio::select! {
+        result = work => result,
+        () = settings.ui.stopped() => Err(crate::ui::Stopped.into()),
+    };
     ep.close().await;
     result
 }
@@ -202,6 +300,7 @@ async fn host(
     progress: &mut Progress,
 ) -> Result<EndpointId> {
     let verify = options.verify();
+    let confirm = confirm_for(settings.ui.clone());
     serve_one(settings, rendezvous, hint, progress, 0, move |arrival| {
         Box::pin(async move {
             let Arrival {
@@ -216,16 +315,7 @@ async fn host(
                 password: &password,
                 verify,
             };
-            run_host(
-                &conn,
-                local,
-                channel,
-                hello,
-                terms,
-                payload,
-                terminal_confirm(),
-            )
-            .await
+            run_host(&conn, local, channel, hello, terms, payload, confirm).await
         })
     })
     .await
@@ -253,7 +343,7 @@ pub struct Joiner {
 }
 
 impl Joiner {
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         self.ep.close().await;
     }
 }
@@ -287,9 +377,10 @@ async fn join_with<T>(
         "pairing: looking for rendezvous endpoint {} (from the first {RENDEZVOUS_WORDS} words of the code)",
         addr.id.fmt_short()
     );
+    progress.app_step(Step::WaitingForPeer);
     progress.phase("pairing: looking for the other machine", None);
     let mut attempts = Attempts::default();
-    let conn = timeout_at(deadline, async {
+    let search_conn = timeout_at(deadline, async {
         // The host may still be registering: retry until the deadline.
         let mut search = std::pin::pin!(async {
             loop {
@@ -314,18 +405,28 @@ async fn join_with<T>(
                 search.await
             }
         }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!(timed_out_message(attempts.last())))?;
+    });
+    let conn = tokio::select! {
+        result = search_conn => result.map_err(|_| anyhow::Error::new(NoAnswer(timed_out_message(attempts.last()))))?,
+        () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+    };
+    progress.app_step(Step::CheckingCode);
     progress.phase("pairing: checking the code", None);
-    let outcome = timeout_at(
+    let running = timeout_at(
         deadline,
         run(conn.clone(), ep.id(), parsed.password, deadline),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!("pairing timed out before both machines finished; nothing was stored")
-    })??;
+    );
+    let outcome = tokio::select! {
+        result = running => result.map_err(|_| {
+            anyhow::Error::new(Interrupted(
+                "pairing timed out before both machines finished; nothing was stored",
+            ))
+        })??,
+        () = settings.ui.stopped() => {
+            conn.close(1u32.into(), b"pairing stopped");
+            return Err(crate::ui::Stopped.into());
+        }
+    };
     Ok((outcome, conn))
 }
 
@@ -341,6 +442,7 @@ async fn join(
     progress: &mut Progress,
 ) -> Result<String> {
     let verify = options.verify();
+    let confirm = confirm_for(settings.ui.clone());
     let joined = join_with(
         settings,
         options,
@@ -354,7 +456,7 @@ async fn join(
                     password: &password,
                     verify,
                 };
-                run_joiner(&conn, local, transfer, terms, terminal_confirm()).await
+                run_joiner(&conn, local, transfer, terms, confirm).await
             })
         },
     )
@@ -380,8 +482,9 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Real book and prompts on the terminal.
-    pub fn terminal(local: Local, name: Option<String>) -> Self {
+    /// Real book and prompts routed through `ui`.
+    pub fn for_ui(ui: Ui, local: Local, name: Option<String>) -> Self {
+        let ask_ui = ui.clone();
         Self {
             local,
             choices: Choices {
@@ -392,9 +495,18 @@ impl Setup {
                         Ok(Box::new(guard) as Box<dyn Held>)
                     })
                 }),
-                ask_name: Box::new(|message| Box::pin(terminal_ask_name(message))),
+                ask_name: Box::new(move |problem| {
+                    let ui = ask_ui.clone();
+                    Box::pin(async move {
+                        if let Some(app) = ui.app() {
+                            app.ask_peer_name(problem.issue, problem.message).await
+                        } else {
+                            terminal_ask_name(problem).await
+                        }
+                    })
+                }),
             },
-            confirm: terminal_confirm(),
+            confirm: confirm_for(ui),
         }
     }
 }
@@ -413,8 +525,8 @@ pub async fn read_answer(prompt: String) -> Result<Option<String>> {
     .map_err(Into::into)
 }
 
-async fn terminal_ask_name(message: String) -> Result<Option<String>> {
-    note!("{message}");
+async fn terminal_ask_name(problem: NameProblem) -> Result<Option<String>> {
+    note!("{}", problem.message);
     Ok(
         read_answer("Another name for the other machine (empty to cancel): ".into())
             .await?
@@ -689,7 +801,11 @@ fn validate_ticket(value: &str, settings: &Settings) -> Result<BlobTicket> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pairing::{frame::Body, handshake::Role};
+    use crate::pairing::{
+        frame::{Body, Mismatch, NumberRefused, NumberSkipped},
+        handshake::Role,
+    };
+    use crate::ui::AppUi;
     use crate::{identity::Address, peers::Peer};
     use iroh::{RelayMode, SecretKey, endpoint::presets};
 
@@ -774,7 +890,7 @@ mod tests {
     }
 
     fn auto(answer: bool, shown: std::sync::Arc<std::sync::Mutex<Vec<Numbers>>>) -> Confirm {
-        Box::new(move |numbers| {
+        Box::new(move |numbers, _| {
             shown.lock().unwrap().push(numbers);
             Box::pin(async move { Ok(answer) })
         })
@@ -789,11 +905,22 @@ mod tests {
         purposes: (Purpose, Purpose),
         shown: std::sync::Arc<std::sync::Mutex<Vec<Numbers>>>,
     ) -> (Result<EndpointId>, Result<String>) {
+        let confirms = (auto(answers.0, shown.clone()), auto(answers.1, shown));
+        pair_confirming(host_password, joiner_password, verify, confirms, purposes).await
+    }
+
+    async fn pair_confirming(
+        host_password: &str,
+        joiner_password: &str,
+        verify: (bool, bool),
+        confirms: (Confirm, Confirm),
+        purposes: (Purpose, Purpose),
+    ) -> (Result<EndpointId>, Result<String>) {
         let host_ep = local_endpoint(Some(rendezvous_key("abacus-abdomen-abdominal"))).await;
         let joiner_ep = local_endpoint(None).await;
         let addr = host_ep.addr();
         let host_password = host_password.to_owned();
-        let host_shown = shown.clone();
+        let (host_confirm, joiner_confirm) = confirms;
         let server = tokio::spawn(async move {
             let conn = host_ep.accept().await.unwrap().await.unwrap();
             let (send, recv) = conn.accept_bi().await.unwrap();
@@ -811,7 +938,7 @@ mod tests {
                         verify: verify.0,
                     },
                     "payload-ticket".into(),
-                    auto(answers.0, host_shown),
+                    host_confirm,
                 )
                 .await
             }
@@ -832,11 +959,14 @@ mod tests {
                     password: joiner_password,
                     verify: verify.1,
                 },
-                auto(answers.1, shown),
+                joiner_confirm,
             ),
         )
         .await
         .unwrap();
+        if joined.is_err() {
+            conn.close(1u32.into(), b"pairing stopped");
+        }
         let hosted = timeout(Duration::from_secs(10), server)
             .await
             .unwrap()
@@ -900,7 +1030,163 @@ mod tests {
                 shown(),
             )
             .await;
-            assert!(host.is_err() && joiner.is_err());
+            // Only the host reads the other's hello: it alone knows the cause.
+            let (host, joiner) = (host.unwrap_err(), joiner.unwrap_err());
+            assert!(joiner.is::<Mismatch>(), "{joiner}");
+            if purposes.0 == purposes.1 {
+                assert!(host.is::<NumberSkipped>(), "{host}");
+            } else {
+                assert!(host.is::<Mismatch>(), "{host}");
+                assert_eq!(
+                    host.to_string(),
+                    "the other machine is not running send/receive; run matching commands with a new code"
+                );
+            }
+        }
+    }
+
+    /// What a person does with the number question of the desktop app.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Person {
+        /// Leaves the question open.
+        Waits,
+        Cancels,
+        /// Stops the operation while the question is open.
+        Stops,
+        TypesWrong,
+    }
+
+    /// The app's confirmation question, answered by `person` once `other`
+    /// shows its own question too.
+    fn in_app(person: Person, both: std::sync::Arc<tokio::sync::Barrier>) -> Confirm {
+        let app = std::sync::Arc::new(std::sync::OnceLock::<std::sync::Arc<AppUi>>::new());
+        let job = app.clone();
+        let ui = AppUi::new(move |event| {
+            let crate::app::Event::Ask(crate::app::Question::Number { reply, .. }) = event else {
+                return;
+            };
+            let (job, both) = (job.clone(), both.clone());
+            tokio::spawn(async move {
+                if person != Person::TypesWrong {
+                    both.wait().await;
+                }
+                match person {
+                    Person::Waits => std::future::pending().await,
+                    Person::Cancels => reply.cancel(),
+                    Person::Stops => job.get().unwrap().request_stop(),
+                    Person::TypesWrong => reply.answer("not it".into()),
+                }
+            });
+        });
+        let _ = app.set(ui.clone());
+        confirm_for(Ui::App(ui))
+    }
+
+    async fn at_the_number(host: Person, joiner: Person) -> (anyhow::Error, anyhow::Error) {
+        let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let (hosted, joined) = pair_confirming(
+            "a-b-c-d",
+            "a-b-c-d",
+            (true, true),
+            (in_app(host, both.clone()), in_app(joiner, both)),
+            (Purpose::Files, Purpose::Files),
+        )
+        .await;
+        (hosted.unwrap_err(), joined.unwrap_err())
+    }
+
+    /// Neither machine waits for its own person once the other one left, and a
+    /// stop, a cancelled question and wrong numbers stay apart on both sides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaving_the_number_question_is_explained_on_both_machines() {
+        use crate::ui::Stopped;
+        for host_leaves in [true, false] {
+            let leave = |person| async move {
+                if host_leaves {
+                    at_the_number(person, Person::Waits).await
+                } else {
+                    let (host, joiner) = at_the_number(Person::Waits, person).await;
+                    (joiner, host)
+                }
+            };
+            let (leaving, other) = leave(Person::Stops).await;
+            assert!(leaving.is::<Stopped>(), "{leaving}");
+            assert!(other.is::<PeerClosed>(), "{other}");
+            assert!(other.to_string().contains("pairing connection closed"));
+            let (leaving, other) = leave(Person::Cancels).await;
+            assert!(leaving.is::<NumberCancelled>(), "{leaving}");
+            assert!(other.is::<NumberRefused>(), "{other}");
+            assert!(other.to_string().contains("did not confirm"), "{other}");
+        }
+        let (host, joiner) = at_the_number(Person::TypesWrong, Person::TypesWrong).await;
+        assert!(host.is::<NumberRefused>(), "{host}");
+        assert!(joiner.is::<NumberRefused>(), "{joiner}");
+    }
+
+    /// A code nobody used and a pairing that ran out of time read the same in a
+    /// terminal; only the first one expired unused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unused_code_expires_and_a_used_one_does_not() {
+        for used in [false, true] {
+            let settings = Settings {
+                relay: None,
+                token: None,
+                timeout: Duration::from_secs(5),
+                relay_only: false,
+                direct_only: true,
+                no_hints: true,
+                ui: Ui::App(AppUi::new(|_| {})),
+            };
+            let host = local_endpoint(Some(rendezvous_key("abacus-abdomen-abdominal"))).await;
+            let addr = host.addr();
+            let limit = Duration::from_millis(if used { 1500 } else { 200 });
+            let rendezvous = Rendezvous::for_test(host, Instant::now() + limit);
+            let joiner = local_endpoint(None).await;
+            let mut held = None;
+            if used {
+                let joiner = joiner.clone();
+                held = Some(tokio::spawn(async move {
+                    let conn = joiner.connect(addr, ALPN).await.unwrap();
+                    let (send, recv) = conn.open_bi().await.unwrap();
+                    let mut channel = Channel::new(&conn, send, recv);
+                    channel
+                        .write(&Frame::Hello {
+                            version: 1,
+                            purpose: "files".into(),
+                            verify: true,
+                            pake: "x".into(),
+                        })
+                        .await
+                        .unwrap();
+                    (conn, channel)
+                }));
+            }
+            let mut progress = Progress::with_ui("send", false, settings.ui.clone());
+            let error = serve_one(
+                &settings,
+                rendezvous,
+                |_| {},
+                &mut progress,
+                0,
+                |arrival| {
+                    Box::pin(async move {
+                        let _arrival = arrival;
+                        std::future::pending::<Result<()>>().await
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.is::<CodeExpired>(), !used);
+            assert_eq!(error.is::<Interrupted>(), used);
+            assert_eq!(
+                format!("{error:#}"),
+                "pairing timed out; create a new code: deadline has elapsed"
+            );
+            if let Some(held) = held {
+                drop(held.await.unwrap());
+            }
+            joiner.close().await;
         }
     }
 
@@ -925,7 +1211,8 @@ mod tests {
         for number in [&numbers[0].mine, &numbers[0].theirs] {
             assert!(
                 number.len() == 7 && number.as_bytes()[3] == b' ',
-                "{number}"
+                "{}",
+                number.as_str()
             );
         }
         for answers in [(false, true), (true, false)] {
@@ -1032,8 +1319,8 @@ mod tests {
                             Ok(Box::new(Memory { book, committed }) as Box<dyn Held>)
                         })
                     }),
-                    ask_name: Box::new(move |message| {
-                        asked_names.lock().unwrap().push(message);
+                    ask_name: Box::new(move |problem| {
+                        asked_names.lock().unwrap().push(problem.message);
                         let answer = names.next().map(str::to_owned);
                         Box::pin(async move { Ok(answer) })
                     }),
@@ -1790,6 +2077,7 @@ mod tests {
             relay_only: false,
             direct_only: false,
             no_hints: true,
+            ui: Ui::Terminal,
         };
         // Control: the same keyed endpoint without the relay-only rendezvous.
         let control = network::bind_keyed(
@@ -1880,6 +2168,7 @@ mod tests {
             relay_only: false,
             direct_only: false,
             no_hints: true,
+            ui: Ui::Terminal,
         };
         // Control: the joiner pairs from a regular endpoint with direct transports.
         let regular = Joiner {

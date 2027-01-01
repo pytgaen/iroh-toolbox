@@ -455,12 +455,19 @@ pub struct Progress {
     total: Option<u64>,
     printed: HashSet<String>,
     drawing: bool,
+    ui: crate::ui::Ui,
+    app_progress: bool,
 }
 
 impl Progress {
     pub fn new(label: &'static str, enabled: bool) -> Self {
+        Self::with_ui(label, enabled, crate::ui::Ui::Terminal)
+    }
+
+    pub fn with_ui(label: &'static str, enabled: bool, ui: crate::ui::Ui) -> Self {
+        let terminal_enabled = enabled && ui.is_terminal();
         Self {
-            enabled,
+            enabled: terminal_enabled,
             live: true,
             label,
             phase: Cow::Borrowed("starting"),
@@ -471,7 +478,19 @@ impl Progress {
             total: None,
             printed: HashSet::new(),
             drawing: false,
+            ui,
+            app_progress: false,
         }
+    }
+
+    /// Reports a structured step to the app UI without changing terminal output.
+    pub fn app_step(&mut self, step: crate::app::Step) {
+        self.app_progress = matches!(step, crate::app::Step::Transferring);
+        self.ui.step(step);
+    }
+
+    pub fn ui(&self) -> &crate::ui::Ui {
+        &self.ui
     }
 
     /// Never rewrites a status line: chat input shares the terminal.
@@ -505,6 +524,11 @@ impl Progress {
 
     pub fn update(&mut self, bytes: u64) {
         self.bytes = bytes;
+        if self.app_progress
+            && let Some(total) = self.total
+        {
+            self.ui.progress(bytes, total, false);
+        }
         let interval = if level() >= 2 { 1000 } else { 200 };
         if self.reported.elapsed() >= Duration::from_millis(interval) {
             self.report();
@@ -513,6 +537,11 @@ impl Progress {
 
     pub fn report_bytes(&mut self, bytes: u64) {
         self.bytes = bytes;
+        if self.app_progress
+            && let Some(total) = self.total
+        {
+            self.ui.progress(bytes, total, true);
+        }
         self.report();
     }
 
@@ -584,6 +613,12 @@ impl Progress {
 
     /// Leave a finished transfer line on screen with its final count.
     pub fn finish(&mut self) {
+        if self.app_progress
+            && let Some(total) = self.total
+        {
+            self.ui.progress(self.bytes, total, true);
+            self.app_progress = false;
+        }
         if !self.drawing {
             return;
         }
@@ -617,6 +652,19 @@ impl Drop for Progress {
 /// Escapes terminal control and bidirectional characters of remote text.
 pub fn safe_text(value: &str) -> String {
     escape(value)
+}
+
+/// Escapes control and bidirectional characters line-by-line while preserving
+/// line breaks and expanding tabs to 4 spaces (for multi-line chat messages).
+pub fn safe_multiline(value: &str) -> String {
+    value
+        .split('\n')
+        .map(|raw_line| {
+            let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            safe_text(&expand_tabs(raw_line, 4))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Text of a local file or tool (a TOML parse error) whose line layout is
@@ -680,6 +728,9 @@ fn escape(value: &str) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+pub(crate) static CONSOLE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -765,6 +816,9 @@ mod tests {
     #[test]
     fn notes_and_errors_escape_hostile_remote_text() {
         use std::sync::{Arc, Mutex};
+        let _guard = super::CONSOLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let seen = Arc::new(Mutex::new(String::new()));
         let sink = Arc::clone(&seen);
         super::attach_console(Box::new(move |text| {

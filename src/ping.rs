@@ -124,3 +124,132 @@ pub async fn connect(
     ep.close().await;
     result
 }
+
+/// Runs a paired-machines-only ping server (`--peers-only`) for the desktop app,
+/// stopping cooperatively when `settings.ui.stopped()` triggers.
+pub(crate) async fn serve_app(settings: &Settings) -> Result<()> {
+    settings.ui.check_stopped()?;
+    settings.ui.step(crate::app::Step::Registering);
+    let serve = Serve {
+        slot: Some(""),
+        allow: &[],
+        port: None,
+        peers_only: true,
+    };
+    let (ep, server) =
+        slot::bind_server(settings, vec![PING_ALPN.to_vec()], Protocol::Ping, serve).await?;
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        return Err(crate::ui::Stopped.into());
+    }
+    settings.ui.step(crate::app::Step::WaitingForPeer);
+    let mut tasks = JoinSet::new();
+    let (pending, active) = (network::Pending::default(), network::Counter::default());
+    let max_connections = 64u64;
+    loop {
+        tokio::select! {
+            () = settings.ui.stopped() => break,
+            incoming = ep.accept() => {
+                let Some(incoming) = incoming else { break; };
+                let Some((incoming, mut handshaking)) = pending.screen(incoming) else {
+                    continue;
+                };
+                let timeout = settings.timeout;
+                let server = server.clone();
+                let active = active.clone();
+                tasks.spawn(async move {
+                    let Some(conn) = slot::accept(server.as_deref(), incoming, "ping", &mut handshaking).await else {
+                        return Ok(());
+                    };
+                    drop(handshaking);
+                    let full = network::at_capacity(active.get(), max_connections);
+                    let Some(_serving) = (!full).then(|| active.try_take(max_connections)).flatten() else {
+                        conn.close(network::BUSY.into(), b"the server is at its connection limit");
+                        return Ok(());
+                    };
+                    echo(conn, timeout).await
+                });
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+    tasks.abort_all();
+    ep.close().await;
+    Ok(())
+}
+
+/// Pings a paired machine (`peer:NAME`) for the desktop app, emitting structured
+/// samples as they arrive and respecting cooperative stop.
+pub(crate) async fn connect_app(
+    settings: &Settings,
+    peer: &str,
+    count: u64,
+) -> Result<Vec<crate::app::PingSample>> {
+    settings.ui.check_stopped()?;
+    crate::identity::check_slot_name(peer)?;
+    let count = count.clamp(1, 20);
+    let target = format!("peer:{peer}");
+    let destination = Destination::parse(&target, &[]).await?;
+    let remote =
+        destination
+            .target
+            .remote("ping connect", Protocol::Ping, &destination.addrs, settings)?;
+    settings.ui.step(crate::app::Step::Registering);
+    let ep = target::bind_client(settings, &destination.target).await?;
+    if settings.ui.is_stopped() {
+        ep.close().await;
+        return Err(crate::ui::Stopped.into());
+    }
+    let result = async {
+        settings.ui.step(crate::app::Step::Connecting);
+        let conn = tokio::select! {
+            res = slot::connect(&ep, &remote, Protocol::Ping, settings) => res?,
+            () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+        };
+        settings.ui.step(crate::app::Step::Transferring);
+        let (mut send, mut recv) = tokio::select! {
+            res = conn.open_bi() => res?,
+            () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+        };
+        let mut samples = Vec::with_capacity(count as usize);
+        for seq in 1..=count {
+            let payload = seq.to_be_bytes();
+            let started = Instant::now();
+            let mut reply = [0; 8];
+            let exchange = tokio::time::timeout(settings.timeout, async {
+                send.write_all(&payload).await?;
+                recv.read_exact(&mut reply).await?;
+                Ok::<_, anyhow::Error>(())
+            });
+            tokio::select! {
+                res = exchange => res.context("ping timed out")??,
+                () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+            }
+            ensure!(reply == payload, "invalid ping reply");
+            let rtt_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let (route, carrier) = network::path_route_and_carrier(&conn);
+            let sample = crate::app::PingSample {
+                seq,
+                rtt_ms,
+                route,
+                carrier,
+            };
+            settings
+                .ui
+                .diagnostic(crate::app::DiagnosticEvent::PingSample(sample.clone()));
+            samples.push(sample);
+            if seq < count {
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(400)) => {}
+                    () = settings.ui.stopped() => return Err(crate::ui::Stopped.into()),
+                }
+            }
+        }
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), recv.read_to_end(4096)).await;
+        Ok(samples)
+    }
+    .await;
+    ep.close().await;
+    result
+}

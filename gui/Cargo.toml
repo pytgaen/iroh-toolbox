@@ -1,0 +1,30 @@
+[workspace]
+
+[package]
+name = "iroh-toolbox-gui"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Experimental desktop window for iroh-toolbox pairing, file transfers, chat and diagnostics"
+license = "Apache-2.0"
+
+[dependencies]
+iroh-toolbox = { path = ".." }
+rune = { git = "https://github.com/anomalyco/rune", rev = "c51b4599548910e5e8eb4742754483933c03a315", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c51b4599548910e5e8eb4742754483933c03a315", default-features = false, features = ["menu"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[profile.release]
+lto = "thin"
+strip = true
